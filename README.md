@@ -1,44 +1,50 @@
 # HTML Hosting + Telegram Mini Bot
 
-Member HTML paste/upload kore nijer link `/s/<id>` pay. Coding server-e thake
+Member HTML paste/upload kore nijer link `/s/<id>` pay, coding server-e thake
 (encoded kore pathano hoy, view-source-e asol HTML shohoje dekha jay na).
 
-**Design QuickPay site-er moto:** dark blue + gold, side drawer menu,
-bottom-e shudhu Home + Menu, emoji nai (SVG icon), bKash/Nagad/Rocket
-asol logo pic.
+**Design:** sada (white) design, rongin gradient button, side drawer menu,
+bottom-e shudhu Home + Menu, emoji nai (SVG icon), bKash/Nagad/Rocket asol logo pic.
+Admin Panel alada page, sada side-menu design, protita feature alada page.
 
 **Plan system:** hosting korte plan kinte hobe.
-- Admin Panel → Plans: plan create/edit/delete (name, price, days,
-  site limit, 0 = Unlimited), ON/OFF. Default Starter ৳50/30din/5site,
-  Pro ৳100/30din/20site, Premium ৳250/90din/Unlimited — Admin bodlate parbe.
-- Member deposit kore balance diye plan kene, meyad thakle din jog hoy,
-  site limit shesh/meyad shesh hole notun hosting bondho, plan kinte bolbe.
-- Admin Users page theke free plan dite parbe, Plan Sales-e bikri dekhbe.
+- Admin Panel → Plans: plan create/edit/delete (name, price, days, site limit,
+  0 = Unlimited), ON/OFF. Default Starter ৳50/30din/5site, Pro ৳100/30din/20site,
+  Premium ৳250/90din/Unlimited.
+- Member deposit kore balance diye plan kene, meyad thakle din jog hoy.
+
+**Refer system:** prottek member-er refer link `https://t.me/<bot>?start=ref_CODE`.
+Bondhu oi link diye eshe plan kinle referrer prothombar fixed bonus (default ৳10)
++ proti plan kenay commission (default 5%) balance-e pay, bot-e message-o jay.
+Admin Panel → Refer Setting theke ON/OFF, bonus, percent bodlano jay.
+
+**Force Join Channel:** Admin Panel → Force Join Channel-e channel jog korle
+join na kora member panel bebohar korte parbe na (Admin bad). Bot-ke protita
+channel-er **Admin** korte hobe, channel jog kore Test button-e jachai koro.
 
 **Deposit:**
-- Manual: bKash/Nagad/Rocket number-e taka + TrxID, Admin approve korle
-  credit (ekbar-i, eki TrxID dubar cholbe na).
+- Manual: bKash/Nagad/Rocket number-e taka + TrxID. Submit korlei **Admin-er
+  bot-e message ashe** Approve/Reject button shoho; approve korle ekbar-i credit,
+  member-o bot-e message pay. Eki TrxID dubar cholbe na.
 - Auto: QuickPay payment link, pay + VERIFY/callback-e ekbar-i credit.
   Brand Key save-er age check hoy, bhul key (SMS Secret) save hoy na.
 
-**Admin Panel full control** (`/admin`, alada page, side menu): Dashboard,
-Users (balance, plan dao, ban, delete), sob Sites, Plans, Plan Sales,
-Deposits (approve/reject), Auto Deposit, Manual Deposit, Site Setting,
-Mini Bot status.
+**Security:** member site sandbox (alada origin) e chole — panel cookie/admin-e
+haat dite pare na; CSRF protection, session token hash + 30 din expiry, rate limit,
+security header (CSP/HSTS/nosniff), initData signature + purono login block,
+banned user block, server file/.env 403, right-click/F12 badha.
+Honest limit: browser-e page cholte HTML browser-e jetei hobe, tai view-source
+100% lukano jay na; encoded + sandbox diye shohoj copy o khoti bondho.
+Note: sandbox-er karone member site-e localStorage kaj nao korte pare.
 
-**Telegram Mini Bot:** command dile notun page khule —
-`/start /app /create /sites /plan /deposit /balance /admin`.
-**Registration/Login nai** — Mini Bot theke khulle auto login (initData
-verify). **Admin-er kono password nai** — Admin Panel shudhu mini bot
-theke `ADMIN_TELEGRAM_ID` mille khulbe.
+**Telegram Mini Bot:** `/start /app /create /sites /plan /refer /deposit /balance /admin`
+— protita command notun page khule. Registration/Login nai, auto login.
+Admin-er kono password nai, shudhu `ADMIN_TELEGRAM_ID` mille Admin Panel khule.
 
 ## Railway env
-- `BOT_TOKEN` — BotFather theke bot token (chat-e dibe na, Railway env-e bosao)
-- `PUBLIC_URL` — Railway domain (na dile `RAILWAY_PUBLIC_DOMAIN` theke nibe)
-- `ADMIN_TELEGRAM_ID` — admin-er Telegram ID (na dile default admin ID thakbe)
+- `BOT_TOKEN` — BotFather theke (chat-e dibe na)
+- `PUBLIC_URL` — na dile `RAILWAY_PUBLIC_DOMAIN` theke nibe
+- `ADMIN_TELEGRAM_ID` — na dile default admin ID
 - Volume `/data` lagao, jate database na hare.
 
 QuickPay Brand Key Admin Panel → Auto Deposit-e bosao (SMS Secret na).
-
-Honest limit: browser-e page cholte HTML browser-e jetei hobe, tai
-view-source 100% lukano jay na; encoded + right-click badha diye shohoj copy bondho.

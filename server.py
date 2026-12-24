@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """HTML Hosting + Telegram Mini Bot.
 Member HTML paste/upload kore link /s/<id> pay, coding server-e thake.
-QuickPay design (dark blue + gold, side drawer, bottom Home+Menu, SVG icon, real pay logo).
+White design, colourful button, side drawer, bottom Home+Menu, SVG icon, real pay logo.
+Refer system, force channel join, manual deposit-e Admin bot-e message + Approve/Reject.
+Full security: CSP/sandbox site, CSRF, session hash+expiry, rate limit, security header.
 Plan system: admin plan banay (name/price/days/site limit), member plan kine hosting kore.
 Deposit manual + QuickPay auto, balance diye plan kena.
 Admin Panel full control. Python stdlib + SQLite.
 Honest limit: browser-e page cholte HTML browser-e jetei hobe, view-source
 100% lukano jay na; encoded + right-click badha diye shohoj copy bondho.
 """
-import os, sqlite3, hashlib, hmac, secrets, base64, json, time, re, html as htmlmod
+import os, sqlite3, hashlib, hmac, secrets, base64, json, time, re, html as htmlmod, math, contextvars
 import threading, urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
@@ -31,6 +33,8 @@ DEFAULTS = {
     "manual_on": "1", "auto_on": "1", "maintenance": "0",
     "bkash_number": "", "nagad_number": "", "rocket_number": "",
     "deposit_min": "10", "deposit_max": "200000", "quickpay_brand_key": "",
+    "refer_on": "1", "refer_bonus": "10", "refer_percent": "5",
+    "force_join_on": "1", "bot_username": "",
 }
 
 def db():
@@ -44,8 +48,20 @@ def db():
     cols = [r[1] for r in c.execute("PRAGMA table_info(users)")]
     for col, typ in [("balance", "REAL DEFAULT 0"), ("telegram_id", "TEXT"), ("name", "TEXT DEFAULT ''"),
                      ("plan_id", "INT"), ("plan_name", "TEXT DEFAULT ''"),
-                     ("plan_until", "INT DEFAULT 0"), ("plan_sites", "INT DEFAULT 0")]:
+                     ("plan_until", "INT DEFAULT 0"), ("plan_sites", "INT DEFAULT 0"),
+                     ("ref_code", "TEXT"), ("referred_by", "INT"),
+                     ("refer_earned", "REAL DEFAULT 0")]:
         if col not in cols: c.execute(f"ALTER TABLE users ADD COLUMN {col} {typ}")
+    c.execute("""CREATE TABLE IF NOT EXISTS channels(id INTEGER PRIMARY KEY,name TEXT,link TEXT,
+        chat_id TEXT,enabled INT DEFAULT 1,created INT)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS refer_earnings(id INTEGER PRIMARY KEY,referrer_id INT,
+        buyer_id INT,amount REAL,kind TEXT,created INT)""")
+    for r in c.execute("SELECT id FROM users WHERE ref_code IS NULL OR ref_code=''").fetchall():
+        while True:
+            code = secrets.token_hex(4).upper()
+            if not c.execute("SELECT id FROM users WHERE ref_code=?", (code,)).fetchone(): break
+        c.execute("UPDATE users SET ref_code=? WHERE id=?", (code, r[0]))
+    c.commit()
     c.execute("""CREATE TABLE IF NOT EXISTS plans(id INTEGER PRIMARY KEY,name TEXT,price REAL,
         days INT,site_limit INT,enabled INT DEFAULT 1,created INT)""")
     c.execute("""CREATE TABLE IF NOT EXISTS plan_sales(id INTEGER PRIMARY KEY,user_id INT,plan_id INT,
@@ -69,6 +85,86 @@ def money(v):
 def esc(v): return htmlmod.escape(str(v if v is not None else ""), quote=True)
 def is_admin(u):
     return bool(u) and bool(u["telegram_id"]) and str(u["telegram_id"]) == str(ADMIN_TG_ID)
+
+def gen_ref_code(c):
+    while True:
+        code = secrets.token_hex(4).upper()
+        if not c.execute("SELECT id FROM users WHERE ref_code=?", (code,)).fetchone(): return code
+
+def ensure_tg_user(c, tg_id, name="", ref_code=""):
+    """Mini bot / tg-login theke user banay. Notun user hole refer boshe (self-refer na)."""
+    tg_id = str(tg_id)
+    r = c.execute("SELECT * FROM users WHERE telegram_id=?", (tg_id,)).fetchone()
+    if r:
+        if name and not r["name"]:
+            c.execute("UPDATE users SET name=? WHERE id=?", (name, r["id"])); c.commit()
+            r = c.execute("SELECT * FROM users WHERE id=?", (r["id"],)).fetchone()
+        return r, False
+    referred_by = None
+    ref_code = re.sub(r"[^A-Za-z0-9]", "", str(ref_code or "")).upper()
+    if ref_code and setting(c, "refer_on") == "1":
+        ref = c.execute("SELECT * FROM users WHERE ref_code=?", (ref_code,)).fetchone()
+        if ref and str(ref["telegram_id"] or "") != tg_id: referred_by = ref["id"]
+    c.execute("""INSERT INTO users(email,pass,created,telegram_id,name,ref_code,referred_by)
+                 VALUES(?,?,?,?,?,?,?)""",
+              (f"tg{tg_id}@telegram.local", hashpw(secrets.token_hex(16)), int(time.time()),
+               tg_id, name or "Member", gen_ref_code(c), referred_by))
+    c.commit()
+    return c.execute("SELECT * FROM users WHERE telegram_id=?", (tg_id,)).fetchone(), True
+
+def tg_notify(chat_id, text, kb=None):
+    if not BOT_TOKEN or not chat_id: return
+    payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
+    if kb: payload["reply_markup"] = {"inline_keyboard": kb}
+    threading.Thread(target=lambda: tg_api("sendMessage", payload), daemon=True).start()
+
+def refer_reward(c, buyer, price):
+    """Plan kinle referrer bonus pay: prothom plan-e fixed bonus + proti plan-e % commission.
+    Buyer transaction-er bhitore call hoy. (referrer_tg, mot_amount) ferot dey."""
+    if setting(c, "refer_on") != "1" or not buyer["referred_by"]: return None, 0
+    ref = c.execute("SELECT * FROM users WHERE id=?", (buyer["referred_by"],)).fetchone()
+    if not ref or ref["banned"]: return None, 0
+    first = c.execute("SELECT COUNT(*) n FROM plan_sales WHERE user_id=?", (buyer["id"],)).fetchone()["n"] == 1
+    total = 0
+    if first:
+        bonus = max(0.0, float(setting(c, "refer_bonus") or 0))
+        if bonus:
+            c.execute("INSERT INTO refer_earnings(referrer_id,buyer_id,amount,kind,created) VALUES(?,?,?,?,?)",
+                      (ref["id"], buyer["id"], bonus, "bonus", int(time.time()))); total += bonus
+    pct = max(0.0, min(100.0, float(setting(c, "refer_percent") or 0)))
+    comm = round(float(price or 0) * pct / 100.0, 2)
+    if comm:
+        c.execute("INSERT INTO refer_earnings(referrer_id,buyer_id,amount,kind,created) VALUES(?,?,?,?,?)",
+                  (ref["id"], buyer["id"], comm, "commission", int(time.time()))); total += comm
+    if total:
+        c.execute("UPDATE users SET balance=balance+?,refer_earned=refer_earned+? WHERE id=?",
+                  (total, total, ref["id"]))
+    return ref["telegram_id"], total
+
+_join_cache = {}
+def force_join_missing(c, u, fresh=False):
+    """Join na kora channel list. Bot channel-er admin hote hobe, nahole check hobe na
+    ebong channel-ta missing dekhabe (Admin test button-e karon dekhbe)."""
+    if not u or is_admin(u) or setting(c, "force_join_on") != "1" or not BOT_TOKEN: return []
+    chans = c.execute("SELECT * FROM channels WHERE enabled=1 ORDER BY id").fetchall()
+    if not chans: return []
+    key = str(u["telegram_id"] or u["id"]); now = time.time()
+    hit = _join_cache.get(key)
+    if hit and not fresh and now - hit[0] < 60: return hit[1]
+    missing = []
+    for ch in chans:
+        r = tg_api("getChatMember", {"chat_id": ch["chat_id"], "user_id": int(u["telegram_id"])})
+        st = ((r.get("result") or {}).get("status") or "") if r.get("ok") else ""
+        joined = st in ("member", "administrator", "creator") or \
+                 (st == "restricted" and (r.get("result") or {}).get("is_member"))
+        if not joined: missing.append(ch)
+    _join_cache[key] = (now, missing)
+    return missing
+
+_csrf_ctx = contextvars.ContextVar("csrf", default="")
+def csrf_token():
+    tok = _csrf_ctx.get()
+    return hmac.new(b"csrf", tok.encode(), hashlib.sha256).hexdigest()[:32] if tok else ""
 
 def migrate_legacy_admin(c):
     """Purono email/password admin account thakle password login bondho kore
@@ -125,6 +221,10 @@ ICONS = {
  "shield": '<path d="M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6z"/><path d="M9 12l2 2 4-4"/>',
  "card": '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 10h18"/>',
  "layers": '<path d="M12 3 3 8l9 5 9-5z"/><path d="M3 13l9 5 9-5"/>',
+ "gift": '<rect x="3.5" y="8" width="17" height="4"/><path d="M5.5 12v9h13v-9M12 8v13"/><path d="M12 8c-4 0-5-1.6-5-3.2C7 3 9.5 2.6 11 4.4L12 8zM12 8c4 0 5-1.6 5-3.2C17 3 14.5 2.6 13 4.4L12 8z"/>',
+ "share": '<circle cx="6" cy="12" r="2.6"/><circle cx="17.5" cy="5.5" r="2.6"/><circle cx="17.5" cy="18.5" r="2.6"/><path d="M8.4 10.8 15.2 6.7M8.4 13.2l6.8 4.1"/>',
+ "send": '<path d="M21 3 10.5 13.5M21 3l-6.8 18-3.7-7.5L3 9.8z"/>',
+ "megaphone": '<path d="M3 11v3l4 .8V10.2z"/><path d="M7 10.2 19 5v14l-12-4.2"/><path d="M9 15.4V19a2 2 0 0 0 4 0v-2.6"/>',
  "sales": '<path d="M6 3h12v18l-2-1.5L14 21l-2-1.5L10 21l-2-1.5L6 21z"/><path d="M9 8h6M9 12h6"/>',
 }
 def icon(name, size=20):
@@ -165,89 +265,96 @@ def qp_call(path, brand_key, payload):
 CSS = """
 @import url('https://fonts.googleapis.com/css2?family=Hind+Siliguri:wght@400;500;600;700&display=swap');
 *{box-sizing:border-box;font-family:'Hind Siliguri',system-ui,sans-serif;-webkit-tap-highlight-color:transparent}
-body{margin:0;background:#050f33;color:#e3ecff;min-height:100vh}
+body{margin:0;background:#f4f7ff;color:#12244d;min-height:100vh}
 .wrap{max-width:560px;margin:auto;padding:14px 14px 96px}
-.top{display:flex;align-items:center;gap:11px;background:#071a4d;border:1px solid #12306e;border-radius:22px;padding:13px 15px;margin-bottom:13px}
-.avatar{width:48px;height:48px;border-radius:15px;background:linear-gradient(135deg,#ffd23e,#f5a623);color:#071a4d;display:grid;place-items:center;font-weight:700;font-size:21px;flex:none}
-.logo{width:48px;height:48px;border-radius:15px;background:linear-gradient(135deg,#0b3fa8,#155eef);border:1px solid #ffd23e;color:#ffd23e;display:grid;place-items:center;flex:none}
+.top{display:flex;align-items:center;gap:11px;background:#fff;border:1px solid #e3ebff;border-radius:22px;padding:13px 15px;margin-bottom:13px;box-shadow:0 4px 18px rgba(20,50,120,.07)}
+.avatar{width:48px;height:48px;border-radius:15px;background:linear-gradient(135deg,#e2136e,#f5a623);color:#fff;display:grid;place-items:center;font-weight:700;font-size:21px;flex:none;box-shadow:0 6px 14px rgba(226,19,110,.3)}
+.logo{width:48px;height:48px;border-radius:15px;background:linear-gradient(135deg,#155eef,#7c3aed);color:#fff;display:grid;place-items:center;flex:none;box-shadow:0 6px 14px rgba(21,94,239,.3)}
 h1{font-size:18px;margin:0;line-height:1.25}h2{font-size:18px;margin:8px 0}h3{margin:6px 0;font-size:16px}
-.sub{font-size:12.5px;color:#9db8e8}
-.balpill{margin-left:auto;background:rgba(255,210,62,.14);border:1px solid rgba(255,210,62,.55);color:#ffd23e;
-border-radius:99px;padding:7px 14px;font-weight:700;font-size:14.5px;white-space:nowrap}
-.card{background:#071a4d;border:1px solid #12306e;border-radius:22px;padding:17px;margin:12px 0}
-.hero{background:linear-gradient(120deg,#0b3fa8,#155eef 60%,#2b8cff);border:1px solid #1d6fe0;border-radius:24px;padding:20px;margin:12px 0;position:relative;overflow:hidden}
-.hero:after{content:'';position:absolute;right:-46px;top:-46px;width:170px;height:170px;border-radius:50%;background:rgba(255,210,62,.18)}
+.sub{font-size:12.5px;color:#68779c}
+.balpill{margin-left:auto;background:#fff3cf;border:1px solid #ffd23e;color:#9a6a00;border-radius:99px;padding:7px 14px;font-weight:700;font-size:14.5px;white-space:nowrap}
+.card{background:#fff;border:1px solid #e3ebff;border-radius:22px;padding:17px;margin:12px 0;box-shadow:0 4px 18px rgba(20,50,120,.07)}
+.hero{background:linear-gradient(120deg,#155eef,#7c3aed 65%,#e2136e);border-radius:24px;padding:20px;margin:12px 0;position:relative;overflow:hidden;box-shadow:0 10px 26px rgba(21,94,239,.35)}
+.hero:after{content:'';position:absolute;right:-46px;top:-46px;width:170px;height:170px;border-radius:50%;background:rgba(255,210,62,.25)}
 .hero .lab{font-size:14px;color:#ffe27a;font-weight:600}.hero .amt{font-size:38px;font-weight:700;line-height:1.15;margin:2px 0 13px;color:#fff}
 .hero .row{position:relative;z-index:1}
-.wbtn{background:linear-gradient(90deg,#ffd23e,#f5a623);color:#071a4d!important;padding:10px 20px;border-radius:13px;font-weight:700;text-decoration:none;font-size:15px;display:inline-flex;gap:7px;align-items:center}
-.gbtn{background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.45);color:#fff!important;padding:10px 20px;border-radius:13px;font-weight:700;text-decoration:none;font-size:15px;display:inline-flex;gap:7px;align-items:center}
+.wbtn{background:linear-gradient(90deg,#ffd23e,#f5a623);color:#5c3d00!important;padding:10px 20px;border-radius:13px;font-weight:700;text-decoration:none;font-size:15px;display:inline-flex;gap:7px;align-items:center;box-shadow:0 6px 16px rgba(245,166,35,.45)}
+.gbtn{background:rgba(255,255,255,.18);border:1.5px solid rgba(255,255,255,.7);color:#fff!important;padding:10px 20px;border-radius:13px;font-weight:700;text-decoration:none;font-size:15px;display:inline-flex;gap:7px;align-items:center}
 .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:12px 0}
 .grid2{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin:12px 0}
-.stat{background:#071a4d;border:1px solid #12306e;border-radius:19px;padding:14px 13px}
+.stat{background:#fff;border:1px solid #e3ebff;border-radius:19px;padding:14px 13px;box-shadow:0 4px 16px rgba(20,50,120,.06)}
 .stat .ic{width:38px;height:38px;border-radius:12px;display:grid;place-items:center;margin-bottom:9px;color:#fff}
-.stat b{font-size:19px;display:block;line-height:1.2}.stat span{font-size:12px;color:#9db8e8}
-.i1{background:linear-gradient(135deg,#ffd23e,#f5a623);color:#071a4d!important}.i2{background:linear-gradient(135deg,#38b6ff,#155eef)}
-.i3{background:linear-gradient(135deg,#00a86b,#047857)}.i4{background:linear-gradient(135deg,#f5a623,#e8890c)}
-.i5{background:linear-gradient(135deg,#e2136e,#a30d4f)}.i6{background:linear-gradient(135deg,#155eef,#0b3fa8)}
-input,textarea,select{width:100%;padding:13px 15px;border-radius:14px;border:1px solid #1a3a7d;
-background:#050f33;color:#fff;margin:6px 0 12px;font-size:15px}option{color:#111}
-input:focus,textarea:focus,select:focus{outline:2px solid #ffd23e;border-color:transparent}
-button,.btn{display:inline-flex;gap:7px;align-items:center;justify-content:center;background:linear-gradient(90deg,#ffd23e,#f5a623);color:#071a4d;border:0;
-padding:11px 18px;border-radius:13px;font-weight:700;cursor:pointer;text-decoration:none;font-size:14.5px;margin:3px 2px}
+.stat b{font-size:19px;display:block;line-height:1.2}.stat span{font-size:12px;color:#68779c}
+.i1{background:linear-gradient(135deg,#ffd23e,#f5a623);color:#5c3d00!important}.i2{background:linear-gradient(135deg,#38b6ff,#155eef)}
+.i3{background:linear-gradient(135deg,#00c853,#047857)}.i4{background:linear-gradient(135deg,#fb923c,#ea580c)}
+.i5{background:linear-gradient(135deg,#f43f8e,#c2185b)}.i6{background:linear-gradient(135deg,#7c3aed,#155eef)}
+input,textarea,select{width:100%;padding:13px 15px;border-radius:14px;border:1.5px solid #d7e2f7;background:#fbfcff;color:#12244d;margin:6px 0 12px;font-size:15px}option{color:#111}
+input:focus,textarea:focus,select:focus{outline:2px solid #155eef;border-color:transparent;background:#fff}
+button,.btn{display:inline-flex;gap:7px;align-items:center;justify-content:center;background:linear-gradient(90deg,#155eef,#7c3aed);color:#fff;border:0;padding:11px 18px;border-radius:13px;font-weight:700;cursor:pointer;text-decoration:none;font-size:14.5px;margin:3px 2px;box-shadow:0 6px 16px rgba(21,94,239,.3);transition:transform .08s}
+button:active,.btn:active{transform:scale(.96)}
 .bigbtn{width:100%;padding:15px;font-size:16.5px;border-radius:15px;text-align:center}
-.btn2{background:linear-gradient(90deg,#38b6ff,#155eef);color:#fff}.btn3{background:linear-gradient(90deg,#00a86b,#047857);color:#fff}
-.btng{background:linear-gradient(90deg,#f5a623,#e8890c);color:#071a4d}.btnr{background:linear-gradient(90deg,#ef4444,#e11d48);color:#fff}
-.btns{background:#0b2a66;color:#e3ecff;border:1px solid #1a3a7d}a{color:#ffd23e}.row{display:flex;gap:9px;flex-wrap:wrap;align-items:center}
-.small{font-size:12.5px;color:#9db8e8}.badge{display:inline-block;padding:2px 10px;border-radius:99px;font-size:12px;font-weight:700}
-.on{background:rgba(0,168,107,.2);color:#2ee6a8}.off{background:rgba(239,68,68,.18);color:#f87171}.pend{background:rgba(245,166,35,.2);color:#ffd23e}
-.nav{position:fixed;left:50%;transform:translateX(-50%);width:min(560px,100%);bottom:0;background:rgba(5,15,51,.97);
-border-top:1px solid #12306e;display:flex;justify-content:space-around;padding:8px 6px calc(8px + env(safe-area-inset-bottom));z-index:50}
-.nav a{color:#9db8e8;text-decoration:none;font-size:12px;text-align:center;padding:6px 34px;border-radius:14px;font-weight:700}
+.btn2{background:linear-gradient(90deg,#38b6ff,#155eef);box-shadow:0 6px 16px rgba(56,182,255,.35)}
+.btn3{background:linear-gradient(90deg,#00c853,#047857);box-shadow:0 6px 16px rgba(0,200,83,.32)}
+.btng{background:linear-gradient(90deg,#fb923c,#ea580c);box-shadow:0 6px 16px rgba(251,146,60,.35)}
+.btnr{background:linear-gradient(90deg,#ef4444,#e11d48);box-shadow:0 6px 16px rgba(239,68,68,.32)}
+.btnp{background:linear-gradient(90deg,#f43f8e,#c2185b);box-shadow:0 6px 16px rgba(244,63,142,.32)}
+.btns{background:#eef3ff;color:#12244d;border:1.5px solid #d7e2f7;box-shadow:none}
+a{color:#155eef}.row{display:flex;gap:9px;flex-wrap:wrap;align-items:center}
+.small{font-size:12.5px;color:#68779c}.badge{display:inline-block;padding:2px 10px;border-radius:99px;font-size:12px;font-weight:700}
+.on{background:#dcfce7;color:#047857}.off{background:#ffe4e6;color:#be123c}.pend{background:#fef3c7;color:#b45309}
+.nav{position:fixed;left:50%;transform:translateX(-50%);width:min(560px,100%);bottom:0;background:rgba(255,255,255,.97);border-top:1px solid #e3ebff;display:flex;justify-content:space-around;padding:8px 6px calc(8px + env(safe-area-inset-bottom));z-index:50;box-shadow:0 -4px 20px rgba(20,50,120,.08)}
+.nav a{color:#68779c;text-decoration:none;font-size:12px;text-align:center;padding:6px 34px;border-radius:14px;font-weight:700}
 .nav a svg{display:block;margin:0 auto 2px}
-.nav a.act{color:#071a4d;background:linear-gradient(120deg,#ffd23e,#f5a623)}
-.notice{background:rgba(245,166,35,.14);border:1px solid rgba(255,210,62,.45);border-radius:15px;padding:11px 14px;margin:10px 0;font-size:14px}
-.err{background:rgba(239,68,68,.15);border:1px solid rgba(248,113,113,.45);border-radius:15px;padding:11px 14px;margin:10px 0}
-.ok{background:rgba(0,168,107,.16);border:1px solid rgba(46,230,168,.45);border-radius:15px;padding:11px 14px;margin:10px 0}
-label{font-size:13.5px;font-weight:600;color:#c9dbff}.switch{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:7px 0}
-.switch input{width:auto;transform:scale(1.4);accent-color:#f5a623}
-.drawer{position:fixed;inset:0;background:rgba(2,6,24,.66);z-index:80;display:none}.drawer.open{display:block}
-.side{width:272px;max-width:86vw;height:100%;background:#071a4d;border-right:1px solid #12306e;padding:17px;overflow:auto}
-.side .sbrand{display:flex;align-items:center;gap:10px;padding-bottom:14px;border-bottom:1px solid #12306e;margin-bottom:10px}
-.side a{display:flex;align-items:center;gap:11px;color:#e3ecff;text-decoration:none;padding:12px 13px;border-radius:13px;margin:5px 0;font-weight:600;font-size:14.5px}
-.side a svg{color:#ffd23e}
-.side a.act{background:linear-gradient(90deg,#0b3fa8,#155eef);color:#fff;border:1px solid #1d6fe0}
+.nav a.act{color:#fff;background:linear-gradient(120deg,#155eef,#7c3aed);box-shadow:0 6px 16px rgba(21,94,239,.35)}
+.notice{background:#fffbeb;border:1px solid #fcd34d;color:#92400e;border-radius:15px;padding:11px 14px;margin:10px 0;font-size:14px}
+.err{background:#fff1f2;border:1px solid #fda4af;color:#9f1239;border-radius:15px;padding:11px 14px;margin:10px 0}
+.ok{background:#ecfdf5;border:1px solid #6ee7b7;color:#065f46;border-radius:15px;padding:11px 14px;margin:10px 0}
+label{font-size:13.5px;font-weight:600;color:#33456e}.switch{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:7px 0}
+.switch input{width:auto;transform:scale(1.4);accent-color:#155eef}
+.drawer{position:fixed;inset:0;background:rgba(10,25,70,.5);z-index:80;display:none}.drawer.open{display:block}
+.side{width:272px;max-width:86vw;height:100%;background:#fff;border-right:1px solid #e3ebff;padding:17px;overflow:auto}
+.side .sbrand{display:flex;align-items:center;gap:10px;padding-bottom:14px;border-bottom:1px solid #e3ebff;margin-bottom:10px}
+.side a{display:flex;align-items:center;gap:11px;color:#12244d;text-decoration:none;padding:11px 12px;border-radius:13px;margin:5px 0;font-weight:600;font-size:14.5px}
+.side a i{width:34px;height:34px;border-radius:11px;display:grid;place-items:center;font-style:normal;color:#fff;flex:none}
+.side a.act{background:#e8f0ff;color:#0b3fa8;border:1px solid #c7dbff}
 .mono{word-break:break-all;font-size:13px}
-.linkprev{border:1.5px dashed rgba(255,210,62,.6);background:rgba(255,210,62,.07);color:#ffe27a;border-radius:14px;padding:12px 15px;margin:6px 0 12px;font-size:14px;word-break:break-all}
-.upload{border:1.5px dashed rgba(56,182,255,.65);background:rgba(21,94,239,.1);border-radius:16px;padding:20px;text-align:center;margin:6px 0 12px;cursor:pointer}
-.upload b{display:block;font-size:15.5px}.upload span{font-size:12.5px;color:#9db8e8}
-.seg{display:flex;background:#050f33;border:1px solid #12306e;border-radius:15px;padding:5px;margin:6px 0 12px}
-.seg button{flex:1;margin:0;background:transparent;color:#9db8e8;border-radius:11px}
-.seg button.act{background:linear-gradient(90deg,#ffd23e,#f5a623);color:#071a4d}
-.paycard{border-radius:17px;padding:14px 16px;margin:9px 0;color:#fff;display:flex;align-items:center;gap:13px}
+.linkprev{border:1.5px dashed #f5a623;background:#fffbeb;color:#92400e;border-radius:14px;padding:12px 15px;margin:6px 0 12px;font-size:14px;word-break:break-all}
+.upload{border:1.5px dashed #38b6ff;background:#eff6ff;border-radius:16px;padding:20px;text-align:center;margin:6px 0 12px;cursor:pointer}
+.upload b{display:block;font-size:15.5px}.upload span{font-size:12.5px;color:#68779c}
+.seg{display:flex;background:#eef3ff;border:1px solid #d7e2f7;border-radius:15px;padding:5px;margin:6px 0 12px}
+.seg button{flex:1;margin:0;background:transparent;color:#68779c;border-radius:11px;box-shadow:none}
+.seg button.act{background:linear-gradient(90deg,#155eef,#7c3aed);color:#fff;box-shadow:0 5px 14px rgba(21,94,239,.3)}
+.paycard{border-radius:17px;padding:14px 16px;margin:9px 0;color:#fff;display:flex;align-items:center;gap:13px;box-shadow:0 8px 20px rgba(20,50,120,.18)}
 .pay-bkash{background:linear-gradient(120deg,#e2136e,#a30d4f)}.pay-nagad{background:linear-gradient(120deg,#f6921e,#d97706)}
 .pay-rocket{background:linear-gradient(120deg,#7c3aed,#5b21b6)}
 .paycard .mono{font-size:16px;font-weight:700}
 .paylogo{width:52px;height:52px;object-fit:contain;background:#fff;border-radius:13px;padding:4px;flex:none}
 .paylogo-sm{width:40px;height:40px;object-fit:contain;background:#fff;border-radius:10px;padding:3px;flex:none}
 .sec{display:flex;align-items:center;gap:10px;margin:4px 0 8px}.sec .ic{width:36px;height:36px;border-radius:11px;display:grid;place-items:center;color:#fff}
-.plancard{background:linear-gradient(150deg,#0b3fa8,#071a4d 70%);border:1px solid #1d6fe0;border-radius:22px;padding:18px;margin:12px 0;position:relative;overflow:hidden}
-.plancard.hot{border:1.5px solid #ffd23e}
-.plancard .pname{font-size:15px;font-weight:700;color:#ffe27a;display:flex;gap:8px;align-items:center}
-.plancard .pprice{font-size:34px;font-weight:700;color:#fff;line-height:1.2}
-.plancard .pprice span{font-size:14px;color:#9db8e8;font-weight:600}
-.pfeat{display:flex;gap:8px;align-items:center;font-size:14px;margin:6px 0;color:#e3ecff}.pfeat svg{color:#2ee6a8;flex:none}
-.progress{height:9px;background:#050f33;border-radius:99px;overflow:hidden;margin:8px 0}
+.plancard{background:#fff;border:1.5px solid #d7e2f7;border-radius:22px;padding:18px;margin:12px 0;position:relative;overflow:hidden;box-shadow:0 4px 18px rgba(20,50,120,.07)}
+.plancard.hot{border:2px solid #f5a623;box-shadow:0 10px 26px rgba(245,166,35,.25)}
+.plancard .pname{font-size:15px;font-weight:700;color:#7c3aed;display:flex;gap:8px;align-items:center}
+.plancard .pprice{font-size:34px;font-weight:700;color:#12244d;line-height:1.2}
+.plancard .pprice span{font-size:14px;color:#68779c;font-weight:600}
+.pfeat{display:flex;gap:8px;align-items:center;font-size:14px;margin:6px 0;color:#33456e}.pfeat svg{color:#00a86b;flex:none}
+.progress{height:9px;background:#e6edfb;border-radius:99px;overflow:hidden;margin:8px 0}
 .progress i{display:block;height:100%;background:linear-gradient(90deg,#ffd23e,#f5a623);border-radius:99px}
+.refcode{border:1.5px dashed #7c3aed;background:#f5f0ff;color:#5b21b6;border-radius:15px;padding:14px;margin:8px 0;text-align:center;font-size:17px;font-weight:700;word-break:break-all}
+.joinrow{display:flex;align-items:center;gap:12px;background:#fff;border:1.5px solid #d7e2f7;border-radius:17px;padding:14px;margin:10px 0;box-shadow:0 4px 16px rgba(20,50,120,.06)}
+.joinrow .ic{width:42px;height:42px;border-radius:13px;display:grid;place-items:center;color:#fff;flex:none}
+form.inline{display:inline}
 """
 
 def page(c, title, body, u=None, active="home", admin=False, msg="", err=""):
     name = esc(setting(c, "site_name"))
     ann = setting(c, "announcement")
-    menu_items = [("/", "home", "হোম", "home"), ("/sites", "globe", "আমার সাইট", "sites"),
-                  ("/create", "plus", "নতুন লিংক", "create"), ("/plan", "crown", "Plan", "plan"),
-                  ("/deposit", "wallet", "ডিপোজিট", "deposit"), ("/profile", "user", "প্রোফাইল", "profile")]
+    menu_items = [("/", "home", "i6", "হোম", "home"), ("/sites", "globe", "i2", "আমার সাইট", "sites"),
+                  ("/create", "plus", "i3", "নতুন লিংক", "create"), ("/plan", "crown", "i1", "Plan", "plan"),
+                  ("/refer", "gift", "i5", "Refer / আয় করো", "refer"),
+                  ("/deposit", "wallet", "i4", "ডিপোজিট", "deposit"), ("/profile", "user", "i6", "প্রোফাইল", "profile")]
     drawer_links = "".join(
-        f'<a class="{"act" if active==k else ""}" href="{h}">{icon(i,19)}{t}</a>' for h, i, t, k in menu_items)
+        f'<a class="{"act" if active==k else ""}" href="{h}"><i class={cls}>{icon(i,18)}</i>{t}</a>'
+        for h, i, cls, t, k in menu_items)
     drawer = f"""<div class=drawer id=drawer onclick="if(event.target==this)this.classList.remove('open')">
     <div class=side><div class=sbrand><div class=logo>{icon('globe',24)}</div>
     <div><h1>{name}</h1><div class=sub>{esc(setting(c,"welcome"))}</div></div></div>{drawer_links}</div></div>"""
@@ -260,7 +367,7 @@ def page(c, title, body, u=None, active="home", admin=False, msg="", err=""):
           (f'<div class=logo>{icon("globe",24)}</div><div><h1>{name}</h1>'
            f'<div class=sub>{esc(setting(c,"welcome"))}</div></div>')
     return f"""<!doctype html><html lang=bn><head><meta charset=utf-8>
-<meta name=viewport content='width=device-width,initial-scale=1'><title>{esc(title)} | {name}</title>
+<meta name=viewport content='width=device-width,initial-scale=1'><meta name=csrf content="{csrf_token()}"><title>{esc(title)} | {name}</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script><style>{CSS}</style></head><body>
 <div class=wrap><div class=top>{top}</div>
 {f'<div class=notice>{esc(ann)}</div>' if ann else ''}
@@ -269,8 +376,14 @@ def page(c, title, body, u=None, active="home", admin=False, msg="", err=""):
 <script>
 try{{var tg=window.Telegram&&Telegram.WebApp;if(tg){{tg.ready();tg.expand();
 if(tg.initData&&!document.cookie.includes('tg_tried=1')){{
-fetch('/api/tg-login',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{initData:tg.initData}})}})
+var sp=(tg.initDataUnsafe&&tg.initDataUnsafe.start_param)||'';
+fetch('/api/tg-login',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{initData:tg.initData,start_param:sp}})}})
 .then(r=>r.json()).then(d=>{{document.cookie='tg_tried=1;path=/;max-age=3600';if(d.ok)location.reload();}}).catch(()=>{{}});}}}}}}catch(e){{}}
+document.addEventListener('contextmenu',function(e){{e.preventDefault();}});
+document.addEventListener('keydown',function(e){{if(e.key=='F12'||(e.ctrlKey&&['u','U','s','S'].includes(e.key)))e.preventDefault();}});
+(function(){{var m=document.querySelector('meta[name=csrf]');if(!m||!m.content)return;
+document.querySelectorAll('form[method=post],form[method=POST]').forEach(function(f){{
+var i=document.createElement('input');i.type='hidden';i.name='_csrf';i.value=m.content;f.appendChild(i);}});}})();
 var mb=document.getElementById('menuBtn');if(mb)mb.onclick=function(e){{e.preventDefault();document.getElementById('drawer').classList.add('open');}};
 function copyTxt(t){{navigator.clipboard&&navigator.clipboard.writeText(t);alert('Copy hoyeche: '+t);}}
 </script></body></html>"""
@@ -278,51 +391,57 @@ function copyTxt(t){{navigator.clipboard&&navigator.clipboard.writeText(t);alert
 ADMIN_CSS = """
 @import url('https://fonts.googleapis.com/css2?family=Hind+Siliguri:wght@400;500;600;700&display=swap');
 *{box-sizing:border-box;font-family:'Hind Siliguri',system-ui,sans-serif;-webkit-tap-highlight-color:transparent}
-body{margin:0;background:#050f33;color:#e3ecff;min-height:100vh}
-.aside{position:fixed;left:0;top:0;bottom:0;width:248px;background:#071a4d;border-right:1px solid #12306e;padding:16px 13px;overflow:auto;z-index:60;transition:transform .25s}
-.abrand{display:flex;align-items:center;gap:10px;padding:4px 6px 14px;border-bottom:1px solid #12306e;margin-bottom:10px}
-.alogo{width:42px;height:42px;border-radius:13px;background:linear-gradient(135deg,#ffd23e,#f5a623);color:#071a4d;display:grid;place-items:center;flex:none}
-.abrand b{font-size:16px;line-height:1.2}.abrand span{display:block;font-size:11.5px;color:#ffd23e;font-weight:700;letter-spacing:.6px}
-.agroup{font-size:11px;font-weight:700;letter-spacing:1px;color:#7d9bd6;margin:15px 8px 6px}
-.aside a{display:flex;align-items:center;gap:10px;color:#e3ecff;text-decoration:none;padding:10px;border-radius:13px;margin:3px 0;font-weight:600;font-size:14px}
+body{margin:0;background:#f4f7ff;color:#12244d;min-height:100vh}
+.aside{position:fixed;left:0;top:0;bottom:0;width:248px;background:#fff;border-right:1px solid #e3ebff;padding:16px 13px;overflow:auto;z-index:60;transition:transform .25s}
+.abrand{display:flex;align-items:center;gap:10px;padding:4px 6px 14px;border-bottom:1px solid #e3ebff;margin-bottom:10px}
+.alogo{width:42px;height:42px;border-radius:13px;background:linear-gradient(135deg,#155eef,#7c3aed);color:#fff;display:grid;place-items:center;flex:none;box-shadow:0 6px 14px rgba(21,94,239,.3)}
+.abrand b{font-size:16px;line-height:1.2}.abrand span{display:block;font-size:11.5px;color:#e2136e;font-weight:700;letter-spacing:.6px}
+.agroup{font-size:11px;font-weight:700;letter-spacing:1px;color:#94a6c9;margin:15px 8px 6px}
+.aside a{display:flex;align-items:center;gap:10px;color:#12244d;text-decoration:none;padding:10px;border-radius:13px;margin:3px 0;font-weight:600;font-size:14px}
 .aside a i{width:32px;height:32px;border-radius:10px;display:grid;place-items:center;font-style:normal;color:#fff;flex:none}
-.aside a.act{background:linear-gradient(90deg,#0b3fa8,#155eef);color:#fff;border:1px solid #1d6fe0}
+.aside a.act{background:#e8f0ff;color:#0b3fa8;border:1px solid #c7dbff}
 .amain{margin-left:248px;padding:0 16px 40px}
-.atop{position:sticky;top:0;background:rgba(5,15,51,.94);backdrop-filter:blur(8px);display:flex;align-items:center;gap:10px;padding:14px 2px;z-index:40}
-.atop h1{font-size:19px;margin:0}.abadge{background:linear-gradient(90deg,#ffd23e,#f5a623);color:#071a4d;font-size:11px;font-weight:700;padding:4px 11px;border-radius:99px}
-.menuBtn{display:none;background:#071a4d;border:1px solid #12306e;color:#ffd23e;border-radius:11px;padding:7px 11px;cursor:pointer}
+.atop{position:sticky;top:0;background:rgba(244,247,255,.94);backdrop-filter:blur(8px);display:flex;align-items:center;gap:10px;padding:14px 2px;z-index:40}
+.atop h1{font-size:19px;margin:0}.abadge{background:linear-gradient(90deg,#e2136e,#f5a623);color:#fff;font-size:11px;font-weight:700;padding:4px 11px;border-radius:99px}
+.menuBtn{display:none;background:#fff;border:1px solid #d7e2f7;color:#155eef;border-radius:11px;padding:7px 11px;cursor:pointer;box-shadow:none}
 .scrim{display:none}
 .acontent{max-width:760px;margin:auto}
-.card{background:#071a4d;border:1px solid #12306e;border-radius:19px;padding:16px;margin:11px 0}
+.card{background:#fff;border:1px solid #e3ebff;border-radius:19px;padding:16px;margin:11px 0;box-shadow:0 4px 18px rgba(20,50,120,.07)}
 h2{font-size:18px;margin:8px 0}h3{margin:6px 0;font-size:16px}
 .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:11px 0}
-.stat{background:#071a4d;border:1px solid #12306e;border-radius:17px;padding:13px}
+.stat{background:#fff;border:1px solid #e3ebff;border-radius:17px;padding:13px;box-shadow:0 4px 16px rgba(20,50,120,.06)}
 .stat .ic{width:36px;height:36px;border-radius:11px;display:grid;place-items:center;margin-bottom:8px;color:#fff}
-.stat b{font-size:18px;display:block;line-height:1.2}.stat span{font-size:12px;color:#9db8e8}
-.i1{background:linear-gradient(135deg,#ffd23e,#f5a623);color:#071a4d!important}.i2{background:linear-gradient(135deg,#38b6ff,#155eef)}
-.i3{background:linear-gradient(135deg,#00a86b,#047857)}.i4{background:linear-gradient(135deg,#f5a623,#e8890c)}
-.i5{background:linear-gradient(135deg,#e2136e,#a30d4f)}.i6{background:linear-gradient(135deg,#155eef,#0b3fa8)}
-input,textarea,select{width:100%;padding:12px 14px;border-radius:13px;border:1px solid #1a3a7d;background:#050f33;color:#fff;margin:5px 0 11px;font-size:14.5px}
-input:focus,textarea:focus,select:focus{outline:2px solid #ffd23e;border-color:transparent}
-button,.btn{display:inline-flex;gap:7px;align-items:center;justify-content:center;background:linear-gradient(90deg,#ffd23e,#f5a623);color:#071a4d;border:0;padding:10px 16px;border-radius:12px;font-weight:700;cursor:pointer;text-decoration:none;font-size:14px;margin:3px 2px}
+.stat b{font-size:18px;display:block;line-height:1.2}.stat span{font-size:12px;color:#68779c}
+.i1{background:linear-gradient(135deg,#ffd23e,#f5a623);color:#5c3d00!important}.i2{background:linear-gradient(135deg,#38b6ff,#155eef)}
+.i3{background:linear-gradient(135deg,#00c853,#047857)}.i4{background:linear-gradient(135deg,#fb923c,#ea580c)}
+.i5{background:linear-gradient(135deg,#f43f8e,#c2185b)}.i6{background:linear-gradient(135deg,#7c3aed,#155eef)}
+input,textarea,select{width:100%;padding:12px 14px;border-radius:13px;border:1.5px solid #d7e2f7;background:#fbfcff;color:#12244d;margin:5px 0 11px;font-size:14.5px}
+input:focus,textarea:focus,select:focus{outline:2px solid #155eef;border-color:transparent;background:#fff}
+button,.btn{display:inline-flex;gap:7px;align-items:center;justify-content:center;background:linear-gradient(90deg,#155eef,#7c3aed);color:#fff;border:0;padding:10px 16px;border-radius:12px;font-weight:700;cursor:pointer;text-decoration:none;font-size:14px;margin:3px 2px;box-shadow:0 6px 16px rgba(21,94,239,.28);transition:transform .08s}
+button:active,.btn:active{transform:scale(.96)}
 .bigbtn{width:100%;padding:14px;font-size:15.5px;text-align:center}
-.btn2{background:linear-gradient(90deg,#38b6ff,#155eef);color:#fff}.btn3{background:linear-gradient(90deg,#00a86b,#047857);color:#fff}
-.btng{background:linear-gradient(90deg,#f5a623,#e8890c);color:#071a4d}.btnr{background:linear-gradient(90deg,#ef4444,#e11d48);color:#fff}
-.btns{background:#0b2a66;color:#e3ecff;border:1px solid #1a3a7d}a{color:#ffd23e}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-.small{font-size:12.5px;color:#9db8e8}.badge{display:inline-block;padding:2px 10px;border-radius:99px;font-size:12px;font-weight:700}
-.on{background:rgba(0,168,107,.2);color:#2ee6a8}.off{background:rgba(239,68,68,.18);color:#f87171}.pend{background:rgba(245,166,35,.2);color:#ffd23e}
-.err{background:rgba(239,68,68,.15);border:1px solid rgba(248,113,113,.45);border-radius:14px;padding:11px 14px;margin:10px 0}
-.ok{background:rgba(0,168,107,.16);border:1px solid rgba(46,230,168,.45);border-radius:14px;padding:11px 14px;margin:10px 0}
-label{font-size:13.5px;font-weight:600;color:#c9dbff}.switch{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid #12306e}
-.switch input{width:auto;transform:scale(1.35);accent-color:#f5a623}
+.btn2{background:linear-gradient(90deg,#38b6ff,#155eef);box-shadow:0 6px 16px rgba(56,182,255,.32)}
+.btn3{background:linear-gradient(90deg,#00c853,#047857);box-shadow:0 6px 16px rgba(0,200,83,.3)}
+.btng{background:linear-gradient(90deg,#fb923c,#ea580c);box-shadow:0 6px 16px rgba(251,146,60,.32)}
+.btnr{background:linear-gradient(90deg,#ef4444,#e11d48);box-shadow:0 6px 16px rgba(239,68,68,.3)}
+.btnp{background:linear-gradient(90deg,#f43f8e,#c2185b);box-shadow:0 6px 16px rgba(244,63,142,.3)}
+.btns{background:#eef3ff;color:#12244d;border:1.5px solid #d7e2f7;box-shadow:none}
+a{color:#155eef}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.small{font-size:12.5px;color:#68779c}.badge{display:inline-block;padding:2px 10px;border-radius:99px;font-size:12px;font-weight:700}
+.on{background:#dcfce7;color:#047857}.off{background:#ffe4e6;color:#be123c}.pend{background:#fef3c7;color:#b45309}
+.err{background:#fff1f2;border:1px solid #fda4af;color:#9f1239;border-radius:14px;padding:11px 14px;margin:10px 0}
+.ok{background:#ecfdf5;border:1px solid #6ee7b7;color:#065f46;border-radius:14px;padding:11px 14px;margin:10px 0}
+label{font-size:13.5px;font-weight:600;color:#33456e}.switch{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid #e3ebff}
+.switch input{width:auto;transform:scale(1.35);accent-color:#155eef}
 .mono{word-break:break-all;font-size:13px}
-.paylogo-sm{width:40px;height:40px;object-fit:contain;background:#fff;border-radius:10px;padding:3px;flex:none}
+.paylogo-sm{width:40px;height:40px;object-fit:contain;background:#fff;border-radius:10px;padding:3px;flex:none;border:1px solid #e3ebff}
 .shortcuts{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:11px 0}
-.shortcuts a{background:#071a4d;border:1px solid #12306e;border-radius:17px;padding:14px 10px;text-align:center;text-decoration:none;color:#e3ecff;font-weight:700;font-size:13.5px}
+.shortcuts a{background:#fff;border:1px solid #e3ebff;border-radius:17px;padding:14px 10px;text-align:center;text-decoration:none;color:#12244d;font-weight:700;font-size:13.5px;box-shadow:0 4px 16px rgba(20,50,120,.06)}
 .shortcuts i{width:40px;height:40px;border-radius:13px;display:grid;place-items:center;margin:0 auto 8px;font-style:normal;color:#fff}
-@media(max-width:820px){.aside{transform:translateX(-105%);box-shadow:0 0 40px rgba(0,0,0,.4)}
+form.inline{display:inline}
+@media(max-width:820px){.aside{transform:translateX(-105%);box-shadow:0 0 40px rgba(10,25,70,.25)}
 .aside.open{transform:none}.amain{margin-left:0}.menuBtn{display:block}
-.scrim.open{display:block;position:fixed;inset:0;background:rgba(2,6,24,.6);z-index:55}}
+.scrim.open{display:block;position:fixed;inset:0;background:rgba(10,25,70,.5);z-index:55}}
 @media(max-width:430px){.grid,.shortcuts{grid-template-columns:repeat(2,1fr)}}
 """
 
@@ -330,14 +449,16 @@ ADMIN_MENU = [
     ("MAIN", [("dash", "chart", "i6", "Dashboard"), ("users", "users", "i1", "Users"),
               ("sites", "globe", "i2", "সব Sites")]),
     ("PLAN", [("plans", "crown", "i1", "Plans"), ("plan-sales", "sales", "i4", "Plan Sales")]),
+    ("REFER", [("refer", "gift", "i5", "Refer Setting")]),
     ("DEPOSIT", [("deposits", "banknote", "i5", "Deposits"), ("auto-deposit", "bolt", "i3", "Auto Deposit"),
                  ("manual-deposit", "card", "i4", "Manual Deposit")]),
-    ("SYSTEM", [("settings", "sliders", "i6", "Site Setting"), ("bot", "bot", "i2", "Mini Bot")]),
+    ("SYSTEM", [("force-join", "megaphone", "i5", "Force Join Channel"),
+                ("settings", "sliders", "i6", "Site Setting"), ("bot", "bot", "i2", "Mini Bot")]),
 ]
 ADMIN_TITLES = {k: t for _, items in ADMIN_MENU for k, _, _, t in items}
 
 def admin_page(c, tab, body, msg="", err=""):
-    """Admin Panel সম্পূর্ণ আলাদা page: QuickPay dark blue+gold, side menu, member nav নেই।"""
+    """Admin Panel সম্পূর্ণ আলাদা page: সাদা design, side menu, member nav নেই।"""
     if tab == "deposit-set": tab = "auto-deposit"
     if tab not in ADMIN_TITLES: tab = "dash"
     menu = ""
@@ -347,7 +468,7 @@ def admin_page(c, tab, body, msg="", err=""):
             menu += f'<a class="{"act" if tab==k else ""}" href="/admin?tab={k}"><i class={cls}>{icon(ic,17)}</i>{t}</a>'
     name = esc(setting(c, "site_name"))
     return f"""<!doctype html><html lang=bn><head><meta charset=utf-8>
-<meta name=viewport content='width=device-width,initial-scale=1'><title>Admin Panel | {name}</title>
+<meta name=viewport content='width=device-width,initial-scale=1'><meta name=csrf content="{csrf_token()}"><title>Admin Panel | {name}</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script><style>{ADMIN_CSS}</style></head><body>
 <div class=scrim id=scrim onclick="toggleSide(0)"></div>
 <aside class=aside id=aside><div class=abrand><div class=alogo>{icon("shield",22)}</div>
@@ -358,16 +479,49 @@ def admin_page(c, tab, body, msg="", err=""):
 <div class=acontent>{f'<div class=ok>{esc(msg)}</div>' if msg else ''}{f'<div class=err>{esc(err)}</div>' if err else ''}{body}</div></div>
 <script>try{{var tg=window.Telegram&&Telegram.WebApp;if(tg){{tg.ready();tg.expand();}}}}catch(e){{}}
 function toggleSide(o){{document.getElementById('aside').classList.toggle('open',!!o);
-document.getElementById('scrim').classList.toggle('open',!!o);}}</script></body></html>"""
+document.getElementById('scrim').classList.toggle('open',!!o);}}
+document.addEventListener('contextmenu',function(e){{e.preventDefault();}});
+document.addEventListener('keydown',function(e){{if(e.key=='F12'||(e.ctrlKey&&['u','U','s','S'].includes(e.key)))e.preventDefault();}});
+(function(){{var m=document.querySelector('meta[name=csrf]');if(!m||!m.content)return;
+document.querySelectorAll('form[method=post],form[method=POST]').forEach(function(f){{
+var i=document.createElement('input');i.type='hidden';i.name='_csrf';i.value=m.content;f.appendChild(i);}});}})();</script></body></html>"""
 
+_rate = {}
 class H(BaseHTTPRequestHandler):
+    server_version = "Server"; sys_version = ""
+    _csp = ("default-src 'self'; script-src 'self' 'unsafe-inline' https://telegram.org; "
+            "style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; "
+            "img-src 'self' data:; connect-src 'self'; frame-ancestors 'self' https://web.telegram.org "
+            f"https://telegram.org https://*.telegram.org; base-uri 'self'; form-action 'self' {QUICKPAY_URL}")
     def log_message(self, *a): pass
+    def end_headers(self):
+        self.send_header("Content-Security-Policy", self._csp)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+        if not getattr(self, "_cache_ok", False):
+            self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+    def client_ip(self):
+        xff = self.headers.get("X-Forwarded-For", "")
+        return (xff.split(",")[0].strip() if xff else self.client_address[0]) or "?"
+    def rate_ok(self, bucket, limit, window=60):
+        now = time.time(); key = (bucket, self.client_ip())
+        hits = [t for t in _rate.get(key, []) if now - t < window]
+        if len(hits) >= limit: _rate[key] = hits; return False
+        hits.append(now); _rate[key] = hits; return True
+    def cookie_token(self):
+        for part in self.headers.get("Cookie", "").split(";"):
+            if part.strip().startswith("token="): return part.strip()[6:]
+        return ""
     def send_html(self, html, code=200):
         b = html.encode(); self.send_response(code)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(b)))
         self.send_header("X-Content-Type-Options", "nosniff"); self.end_headers(); self.wfile.write(b)
     def send_bytes(self, b, ctype):
+        self._cache_ok = True
         self.send_response(200); self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(b)))
         self.send_header("Cache-Control", "public, max-age=86400"); self.end_headers(); self.wfile.write(b)
@@ -376,14 +530,22 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
     def user(self):
-        tok = ""
-        for part in self.headers.get("Cookie", "").split(";"):
-            if part.strip().startswith("token="): tok = part.strip()[6:]
+        tok = self.cookie_token()
         if not tok: return None
-        c = db(); r = c.execute("SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=?", (tok,)).fetchone(); c.close()
-        return r
+        th = hashlib.sha256(tok.encode()).hexdigest()
+        c = db()
+        r = c.execute("""SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id
+                         WHERE s.token=? AND s.created>?""", (th, int(time.time()) - 30 * 86400)).fetchone()
+        if not r:  # purono (hash chara) session thakle ekbar migrate
+            r = c.execute("SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=?", (tok,)).fetchone()
+            if r:
+                c.execute("UPDATE sessions SET token=? WHERE token=?", (th, tok)); c.commit()
+        c.close(); return r
     def raw_body(self):
-        n = int(self.headers.get("Content-Length", 0)); return self.rfile.read(n) if n else b""
+        try: n = int(self.headers.get("Content-Length", 0))
+        except Exception: n = 0
+        if n > 3 * 1024 * 1024: return b"__TOO_BIG__"
+        return self.rfile.read(n) if n else b""
     def form(self, raw=None):
         return {k: v[0] for k, v in parse_qs((raw if raw is not None else self.raw_body()).decode(errors="ignore")).items()}
     def redirect(self, to, cookie=None):
@@ -397,11 +559,37 @@ class H(BaseHTTPRequestHandler):
         <p class=small>এখানে কোনো Registration / Login নেই।<br>Telegram বটে /start দিলেই auto login হয়ে Member Panel খুলবে।</p>
         </div>"""))
 
+    def join_gate(self, c, u, missing):
+        rows = ""
+        for ch in missing:
+            link = ch["link"] or ("https://t.me/" + str(ch["chat_id"]).lstrip("@"))
+            rows += f"""<div class=joinrow><div class="ic i2">{icon("megaphone",20)}</div>
+            <div style="flex:1"><b>{esc(ch['name'])}</b><div class=small>Channel-এ join করো</div></div>
+            <a class="btn btn2" href="{esc(link)}" target=_blank>{icon("send",16)}Join</a></div>"""
+        body = f"""<div class=card style="text-align:center;padding:26px 18px">
+        <div class=logo style="margin:auto;width:64px;height:64px">{icon("megaphone",30)}</div>
+        <h2>আগে Channel Join করো</h2>
+        <p class=small>নিচের channel গুলোতে join না করলে panel ব্যবহার করা যাবে না।<br>Join করে এসে আবার চেক করো।</p></div>
+        {rows}
+        <a class="btn bigbtn btn3" href="/?recheck=1">{icon("check",18)} Join করেছি, আবার চেক করো</a>"""
+        return self.send_html(page(c, "Channel Join", body, u, "home"))
+
     # ---------- GET ----------
     def do_GET(self):
         uq = urlparse(self.path); p = uq.path; q = {k: v[0] for k, v in parse_qs(uq.query).items()}
+        _csrf_ctx.set(self.cookie_token())
+        if p.startswith("/.") or p.endswith((".py", ".db", ".env", ".sqlite", ".bak", ".zip")) or \
+           p in ("/server.py", "/Dockerfile", "/railway.json"):
+            return self.send_html("403", 403)
         c = db(); u = self.user()
         msg, err = q.get("msg", ""), q.get("err", "")
+        if u and u["banned"] and not is_admin(u) and not p.startswith("/s/"):
+            return self.send_html(page(c, "Banned", """<div class=card style="text-align:center;padding:30px 20px">
+            <h2>আইডি ব্যান করা হয়েছে</h2><p class=small>সাপোর্টে যোগাযোগ করো।</p></div>""", u), 403)
+        if u and p in ("/", "/sites", "/create", "/deposit", "/profile", "/plan", "/refer") or \
+           (u and (p.startswith("/edit/") or p.startswith("/deposit/verify/"))):
+            missing = force_join_missing(c, u, fresh=q.get("recheck") == "1")
+            if missing: return self.join_gate(c, u, missing)
         if p in ("/img/bkash.png", "/img/nagad.jpg", "/img/rocket.jpg"):
             fn = {"bkash": "bkash-logo.b64", "nagad": "nagad-logo.b64", "rocket": "rocket-logo.b64"}[p.split("/")[2].split(".")[0]]
             fp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", fn)
@@ -418,7 +606,11 @@ class H(BaseHTTPRequestHandler):
             r = c.execute("""SELECT s.* FROM sites s JOIN users u ON u.id=s.user_id
                              WHERE s.id=? AND s.enabled=1 AND u.banned=0""", (sid,)).fetchone()
             if not r: return self.send_html(page(c, "Not found", "<div class=card><h2>লিংক পাওয়া যায়নি / বন্ধ আছে</h2></div>"), 404)
+            if not self.rate_ok("site", 300): return self.send_html("429", 429)
             c.execute("UPDATE sites SET views=views+1 WHERE id=?", (sid,)); c.commit()
+            # Member-er HTML alada (opaque) origin-e cholbe: panel cookie/admin-e haat dite parbe na.
+            self._csp = ("sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads; "
+                         "default-src * data: blob: 'unsafe-inline' 'unsafe-eval'; frame-ancestors *")
             enc = base64.b64encode(r["html"].encode()).decode()
             html = f"""<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>
 <title>{esc(r['name'])}</title></head><body><script>
@@ -427,7 +619,7 @@ document.addEventListener('keydown',e=>{{if(e.key=='F12'||(e.ctrlKey&&['u','U','
 var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d)));document.close();</script></body></html>"""
             c.close(); return self.send_html(html)
         if p == "/logout": return self.redirect("/", "token=; Path=/; Max-Age=0; SameSite=Lax")
-        if p in ("/", "/sites", "/create", "/deposit", "/profile", "/plan") and not u:
+        if p in ("/", "/sites", "/create", "/deposit", "/profile", "/plan", "/refer") and not u:
             if p == "/":
                 plans = c.execute("SELECT * FROM plans WHERE enabled=1 ORDER BY price").fetchall()
                 pcards = ""
@@ -469,7 +661,7 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
             document.getElementById('upBox').style.display=up?'block':'none';document.getElementById('html').style.display=up?'none':'block';}}</script>"""
             else:
                 create_card = f"""<div class=plancard hot><div class=pname>{icon("crown",18)}Hosting করতে Plan লাগবে</div>
-            <p class=small style="color:#c9dbff">{'তোমার plan-এর মেয়াদ শেষ।' if pi['name'] else 'এখনো কোনো plan কেনা হয়নি।'} Plan কিনলেই HTML hosting করে নিজের লিংক বানাতে পারবে।</p>
+            <p class=small style="color:#5b6b8c">{'তোমার plan-এর মেয়াদ শেষ।' if pi['name'] else 'এখনো কোনো plan কেনা হয়নি।'} Plan কিনলেই HTML hosting করে নিজের লিংক বানাতে পারবে।</p>
             <a class="btn bigbtn" href=/plan>{icon("crown",18)} Plan দেখো ও কিনো</a></div>"""
             body = f"""<div class=hero><div class=lab>আমার ব্যালেন্স</div><div class=amt>{money(u['balance'])}</div>
             <div class=row><a class=wbtn href=/deposit>{icon("plus",17)}ডিপোজিট</a><a class=gbtn href=/plan>{icon("crown",17)}Plan</a></div></div>
@@ -477,8 +669,38 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
             <div class=stat><div class="ic i6">{icon("globe",19)}</div><b>{sites['n']}</b><span>মোট সাইট</span></div>
             <div class=stat><div class="ic i2">{icon("eye",19)}</div><b>{sites['v']:,}</b><span>মোট ভিউ</span></div>
             <div class=stat><div class="ic i1">{icon("crown",19)}</div><b>{plan_stat}</b><span>{plan_sub}</span></div></div>
-            {create_card}"""
+            {create_card}
+            <div class=plancard><div class=pname>{icon("gift",18)}Refer করে আয় করো</div>
+            <p class=small>বন্ধুকে refer link দাও। সে plan কিনলেই তুমি bonus + commission পাবে।</p>
+            <a class="btn bigbtn btnp" href=/refer>{icon("share",18)} আমার Refer Link</a></div>"""
             return self.send_html(page(c, "Home", body, u, "home", msg=msg, err=err))
+        if p == "/refer":
+            code = u["ref_code"] or ""
+            bot_un = setting(c, "bot_username")
+            link = f"https://t.me/{bot_un}?start=ref_{code}" if bot_un else code
+            total_ref = c.execute("SELECT COUNT(*) n FROM users WHERE referred_by=?", (u["id"],)).fetchone()["n"]
+            buyers = c.execute("""SELECT COUNT(DISTINCT buyer_id) n FROM refer_earnings
+                                  WHERE referrer_id=? AND kind='bonus'""", (u["id"],)).fetchone()["n"]
+            bonus = setting(c, "refer_bonus"); pct = setting(c, "refer_percent")
+            rows = ""
+            for r in c.execute("""SELECT name,telegram_id,created FROM users WHERE referred_by=?
+                                  ORDER BY id DESC LIMIT 50""", (u["id"],)).fetchall():
+                rows += f"""<div class=card><b>{esc(r['name'] or 'Member')}</b>
+                <div class=small>ID: {esc(r['telegram_id'] or '-')} · {fmt_date(r['created'])}</div></div>"""
+            share = "https://t.me/share/url?url=" + quote(link) + "&text=" + quote("HTML Hosting — plan কিনে নিজের লিংক বানাও")
+            off = "" if setting(c, "refer_on") == "1" else '<div class=err>Refer এখন বন্ধ আছে।</div>'
+            body = f"""{off}<div class=hero><div class=lab>Refer আয়</div><div class=amt>{money(u['refer_earned'])}</div>
+            <div class=row><span class=wbtn>{icon("users",17)}{total_ref} জন refer</span>
+            <span class=gbtn>{icon("crown",17)}{buyers} জন plan কিনেছে</span></div></div>
+            <div class=card><div class=sec><div class="ic i5">{icon("gift",18)}</div><h3>আমার Refer Link</h3></div>
+            <div class=refcode>{esc(link)}</div>
+            <div class=row><button class=btnp onclick="copyTxt('{esc(link)}')">{icon("copy",16)}Copy Link</button>
+            <a class="btn btn2" href="{esc(share)}" target=_blank>{icon("share",16)}Share করো</a></div>
+            <p class=small>বন্ধু এই link দিয়ে বটে ঢুকে plan কিনলে প্রথমবার <b>{money(bonus)}</b> bonus,
+            আর প্রতি plan কেনায় <b>{esc(pct)}%</b> commission সরাসরি তোমার ব্যালেন্সে যোগ হবে।</p></div>
+            <h2>আমার Refer করা Member ({total_ref})</h2>
+            {rows or '<div class=card>এখনো কেউ refer link দিয়ে আসেনি। Link শেয়ার করো!</div>'}"""
+            return self.send_html(page(c, "Refer", body, u, "refer", msg=msg, err=err))
         if p == "/plan":
             pi = plan_info(c, u)
             n = c.execute("SELECT COUNT(*) n FROM sites WHERE user_id=?", (u["id"],)).fetchone()["n"]
@@ -527,8 +749,8 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
                 <div class=mono><a href=/s/{s['id']} target=_blank>{esc(link)}</a></div>
                 <div class=row><button class=btn2 onclick="copyTxt('{esc(link)}')">{icon("copy",16)}Copy Link</button>
                 <a class="btn btng" href=/edit/{s['id']}>{icon("edit",16)}Edit</a>
-                <a class="btn btns" href=/toggle/{s['id']}>{'OFF করো' if s['enabled'] else 'ON করো'}</a>
-                <a class="btn btnr" href=/delete/{s['id']} onclick="return confirm('Delete hobe?')">{icon("trash",16)}Delete</a></div></div>"""
+                <form class=inline method=post action=/toggle/{s['id']}><button class=btns>{'OFF করো' if s['enabled'] else 'ON করো'}</button></form>
+                <form class=inline method=post action=/delete/{s['id']} onsubmit="return confirm('Delete hobe?')"><button class=btnr>{icon("trash",16)}Delete</button></form></div></div>"""
             return self.send_html(page(c, "My Sites", "<h2>আমার সাইট</h2>" + (items or "<div class=card>এখনো সাইট নেই। <a href=/create>তৈরি করো</a></div>"), u, "sites", msg=msg, err=err))
         if p == "/create" or p.startswith("/edit/"):
             s = None
@@ -550,11 +772,6 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
             <label>HTML code</label><textarea id=html name=html rows=9 required placeholder='&lt;html&gt;...'>{esc(s['html']) if s else ''}</textarea>
             <button class=bigbtn>{icon("check" if s else "bolt",18)} {'Save' if s else 'লিংক তৈরি করুন'}</button></form></div>"""
             return self.send_html(page(c, "Create", body, u, "create", msg=msg, err=err))
-        if p.startswith("/toggle/") or p.startswith("/delete/"):
-            act, sid = p.strip("/").split("/", 1)
-            if act == "toggle": c.execute("UPDATE sites SET enabled=1-enabled WHERE id=? AND user_id=?", (sid, u["id"]))
-            else: c.execute("DELETE FROM sites WHERE id=? AND user_id=?", (sid, u["id"]))
-            c.commit(); c.close(); return self.redirect("/sites?msg=" + quote("হয়ে গেছে"))
         if p == "/deposit":
             deps = c.execute("SELECT * FROM deposits WHERE user_id=? ORDER BY id DESC LIMIT 30", (u["id"],)).fetchall()
             nums = ""
@@ -606,32 +823,17 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
             <div class=hero><div class=lab>আমার ব্যালেন্স</div><div class=amt>{money(u['balance'])}</div>
             <div class=row><a class=wbtn href=/deposit>{icon("plus",17)}ডিপোজিট</a><a class=gbtn href=/sites>{icon("globe",17)}আমার সাইট ({n})</a></div></div>
             <div class=plancard><div class=pname>{icon("crown",18)}আমার Plan</div>
-            <p class=small style="color:#c9dbff">{plan_line}</p>
+            <p class=small style="color:#5b6b8c">{plan_line}</p>
             <a class="btn bigbtn" href=/plan>{icon("crown",18)} Plan দেখো / কিনো</a></div>
+            <div class=plancard><div class=pname>{icon("gift",18)}Refer আয় — {money(u['refer_earned'])}</div>
+            <p class=small>Refer link শেয়ার করে bonus + commission আয় করো।</p>
+            <a class="btn bigbtn btnp" href=/refer>{icon("share",18)} Refer Link দেখো</a></div>
 """
             return self.send_html(page(c, "Profile", body, u, "profile", msg=msg, err=err))
         if p == "/admin":
             if not is_admin(u):
                 return self.send_html(page(c, "Admin", "<div class=card><h2>শুধু Admin ঢুকতে পারবে</h2><p class=small>Mini bot থেকে /admin দিলে Admin Telegram ID মিললেই Panel খুলবে।</p></div>", u, "admin"), 403)
             tab = q.get("tab", "dash"); return self.send_html(admin_page(c, tab, self.admin_body(c, tab), msg=msg, err=err))
-        m = re.match(r"^/admin/(ban|del-user|toggle-site|del-site|dep-approve|dep-reject|plan-delete)/(.+)$", p)
-        if m:
-            if not is_admin(u): return self.send_html("403", 403)
-            act, ident = m.groups()
-            if act == "plan-delete": c.execute("DELETE FROM plans WHERE id=?", (ident,))
-            if act == "ban": c.execute("UPDATE users SET banned=1-banned WHERE id=? AND (telegram_id IS NULL OR telegram_id!=?)", (ident, str(ADMIN_TG_ID)))
-            elif act == "del-user":
-                c.execute("DELETE FROM sites WHERE user_id=?", (ident,))
-                c.execute("DELETE FROM deposits WHERE user_id=?", (ident,))
-                c.execute("DELETE FROM sessions WHERE user_id=?", (ident,))
-                c.execute("DELETE FROM users WHERE id=? AND (telegram_id IS NULL OR telegram_id!=?)", (ident, str(ADMIN_TG_ID)))
-            elif act == "toggle-site": c.execute("UPDATE sites SET enabled=1-enabled WHERE id=?", (ident,))
-            elif act == "del-site": c.execute("DELETE FROM sites WHERE id=?", (ident,))
-            elif act == "dep-approve": credit_once(c, int(ident), "approved")
-            elif act == "dep-reject": c.execute("UPDATE deposits SET status='rejected' WHERE id=? AND credited=0", (ident,))
-            c.commit(); c.close()
-            tab = {"ban": "users", "del-user": "users", "toggle-site": "sites", "del-site": "sites", "plan-delete": "plans"}.get(act, "deposits")
-            return self.redirect(f"/admin?tab={tab}&msg=" + quote("হয়ে গেছে"))
         return self.send_html(page(c, "404", "<div class=card><h2>404 — পেজ নেই</h2></div>", u), 404)
 
     def admin_body(self, c, tab):
@@ -647,7 +849,7 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
                 rows += f"""<div class=card><b>{esc(usr['name'] or usr['email'])}</b> <span class=small>{esc(usr['email'])}</span>
                 {'<span class="badge off">BANNED</span>' if usr['banned'] else ''}
                 <div class=small>ব্যালেন্স {money(usr['balance'])} · সাইট {n} · TG {esc(usr['telegram_id'] or '-')}</div>
-                <div class=small>Plan: <b>{plan_txt}</b></div>
+                <div class=small>Plan: <b>{plan_txt}</b> · Refer: {c.execute("SELECT COUNT(*) n FROM users WHERE referred_by=?", (usr["id"],)).fetchone()["n"]} জন · আয় {money(usr["refer_earned"])}</div>
                 <form method=post action=/admin/give-plan class=row><input type=hidden name=user_id value={usr['id']}>
                 <select name=plan_id style="width:auto;flex:1;min-width:170px">{plan_opts}</select>
                 <button class=btng>{icon("crown",16)}Plan দাও (free)</button></form>
@@ -655,8 +857,8 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
                 <input name=amount type=number step=any placeholder='৳ পরিমাণ' style="width:130px" required>
                 <button name=act value=add class=btn3>যোগ</button><button name=act value=cut class=btnr>কাটো</button>
                 <button name=act value=set class=btn2>Set</button></form>
-                <div class=row><a class="btn btng" href=/admin/ban/{usr['id']}>{'Unban' if usr['banned'] else 'Ban'}</a>
-                <a class="btn btnr" href=/admin/del-user/{usr['id']} onclick="return confirm('User + sob site delete hobe?')">Delete User</a></div></div>"""
+                <div class=row><form class=inline method=post action=/admin/ban/{usr['id']}><button class=btng>{'Unban' if usr['banned'] else 'Ban'}</button></form>
+                <form class=inline method=post action=/admin/del-user/{usr['id']} onsubmit="return confirm('User + sob site delete hobe?')"><button class=btnr>Delete User</button></form></div></div>"""
             return "<h2>Users</h2>" + rows
         if tab == "sites":
             rows = ""
@@ -664,20 +866,20 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
                 rows += f"""<div class=card><b>{esc(s['name'])}</b> <span class="badge {'on' if s['enabled'] else 'off'}">{'ON' if s['enabled'] else 'OFF'}</span>
                 <div class=small>/s/{s['id']} · {esc(s['email'])} · views {s['views']}</div>
                 <div class=row><a class="btn btn2" href=/s/{s['id']} target=_blank>খোলো</a>
-                <a class="btn btng" href=/admin/toggle-site/{s['id']}>ON/OFF</a>
-                <a class="btn btnr" href=/admin/del-site/{s['id']} onclick="return confirm('Delete hobe?')">Delete</a></div></div>"""
+                <form class=inline method=post action=/admin/toggle-site/{s['id']}><button class=btng>ON/OFF</button></form>
+                <form class=inline method=post action=/admin/del-site/{s['id']} onsubmit="return confirm('Delete hobe?')"><button class=btnr>Delete</button></form></div></div>"""
             return "<h2>সব Sites</h2>" + (rows or "<div class=card>সাইট নেই</div>")
         if tab == "deposits":
             rows = ""
-            for d in c.execute("SELECT d.*,u.email FROM deposits d JOIN users u ON u.id=d.user_id ORDER BY d.id DESC LIMIT 100").fetchall():
+            for d in c.execute("SELECT d.*,u.email,u.name uname,u.telegram_id utg FROM deposits d JOIN users u ON u.id=d.user_id ORDER BY d.id DESC LIMIT 100").fetchall():
                 badge = "on" if d["status"] in ("paid", "approved") else ("pend" if d["status"] == "pending" else "off")
                 act = ""
                 if d["status"] == "pending":
-                    act = f"""<div class=row><a class="btn btn3" href=/admin/dep-approve/{d['id']}>Approve</a>
-                    <a class="btn btnr" href=/admin/dep-reject/{d['id']}>Reject</a></div>"""
+                    act = f"""<div class=row><form class=inline method=post action=/admin/dep-approve/{d['id']}><button class=btn3>Approve</button></form>
+                    <form class=inline method=post action=/admin/dep-reject/{d['id']}><button class=btnr>Reject</button></form></div>"""
                 rows += f"""<div class=card><div class=row>{pay_logo(d['method'] if d['method'] in PAY_LOGOS else 'bkash', 'paylogo-sm')}<b>{money(d['amount'])}</b> · {esc(d['kind'])} · {esc(d['method'])}
                 <span class="badge {badge}">{esc(d['status'])}</span></div>
-                <div class=small>#{d['id']} · {esc(d['email'])} · TrxID {esc(d['trx_id'] or '-')}</div>{act}</div>"""
+                <div class=small>#{d['id']} · {esc(d['uname'] or d['email'])} · TG {esc(d['utg'] or '-')} · TrxID {esc(d['trx_id'] or '-')}</div>{act}</div>"""
             return "<h2>Deposits</h2>" + (rows or "<div class=card>Deposit নেই</div>")
         if tab in ("deposit-set", "auto-deposit"):
             key = setting(c, "quickpay_brand_key")
@@ -717,7 +919,7 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
                 <div class=switch><label>Plan ON (member দেখবে)</label>
                 <input type=checkbox name=enabled {'checked' if pl['enabled'] else ''}></div>
                 <button>{icon("check",16)}Save</button>
-                <a class="btn btnr" href=/admin/plan-delete/{pl['id']} onclick="return confirm('Plan delete hobe?')">{icon("trash",16)}Delete</a>
+                <button class=btnr formaction=/admin/plan-delete/{pl['id']} onclick="return confirm('Plan delete hobe?')">{icon("trash",16)}Delete</button>
                 </form></div>"""
             return f"""<h2>Plans</h2>
             <div class=card><h3>নতুন Plan তৈরি</h3>
@@ -746,6 +948,49 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
             <div class=stat><div class="ic i3">{icon("banknote",18)}</div><b>{money(tot['t'])}</b><span>মোট plan আয়</span></div>
             <div class=stat><div class="ic i6">{icon("users",18)}</div><b>{c.execute("SELECT COUNT(*) n FROM users WHERE plan_id IS NOT NULL AND (plan_until=0 OR plan_until>?)", (int(time.time()),)).fetchone()['n']}</b><span>Active plan member</span></div></div>
             {rows or '<div class=card>এখনো plan বিক্রি হয়নি</div>'}"""
+        if tab == "refer":
+            rows = ""
+            for r in c.execute("""SELECT u.name,u.telegram_id,u.refer_earned,
+                    (SELECT COUNT(*) FROM users x WHERE x.referred_by=u.id) n
+                    FROM users u WHERE n>0 OR u.refer_earned>0 ORDER BY u.refer_earned DESC LIMIT 50""").fetchall():
+                rows += f"""<div class=card><b>{esc(r['name'] or 'Member')}</b>
+                <div class=small>TG {esc(r['telegram_id'] or '-')} · Refer {r['n']} জন · আয় {money(r['refer_earned'])}</div></div>"""
+            tot = c.execute("""SELECT (SELECT COUNT(*) FROM users WHERE referred_by IS NOT NULL) n,
+                (SELECT COALESCE(SUM(amount),0) FROM refer_earnings) t""").fetchone()
+            bot_un = setting(c, "bot_username")
+            return f"""<h2>Refer Setting</h2>
+            <div class=grid><div class=stat><div class="ic i5">{icon("gift",18)}</div><b>{tot['n']}</b><span>Refer দিয়ে আসা member</span></div>
+            <div class=stat><div class="ic i3">{icon("banknote",18)}</div><b>{money(tot['t'])}</b><span>মোট refer আয় দেওয়া</span></div>
+            <div class=stat><div class="ic i6">{icon("bot",18)}</div><b>{'@'+esc(bot_un) if bot_un else '-'}</b><span>Bot username</span></div></div>
+            <div class=card><form method=post action=/admin/refer-settings>
+            <div class=switch><label>Refer ON</label><input type=checkbox name=refer_on {'checked' if setting(c,'refer_on')=='1' else ''}></div>
+            <label>প্রথম plan কিনলে bonus (৳)</label><input name=refer_bonus type=number step=any value="{esc(setting(c,'refer_bonus'))}">
+            <label>প্রতি plan কেনায় commission (%)</label><input name=refer_percent type=number step=any value="{esc(setting(c,'refer_percent'))}">
+            <button class=bigbtn>Save</button></form>
+            <p class=small>Member-এর refer link: https://t.me/{esc(bot_un) or 'তোমার-বট'}?start=ref_CODE — বন্ধু ওই link দিয়ে এসে plan কিনলেই referrer-এর ব্যালেন্সে bonus + commission যোগ হবে, বটে message-ও যাবে।</p></div>
+            <h3>Top Referrer</h3>{rows or '<div class=card>এখনো refer হয়নি</div>'}"""
+        if tab == "force-join":
+            rows = ""
+            for ch in c.execute("SELECT * FROM channels ORDER BY id").fetchall():
+                rows += f"""<div class=card><div class=row><b>{esc(ch['name'])}</b>
+                <span class="badge {'on' if ch['enabled'] else 'off'}">{'ON' if ch['enabled'] else 'OFF'}</span></div>
+                <div class=small>{esc(ch['link'])} · Chat: {esc(ch['chat_id'])}</div>
+                <div class=row><form class=inline method=post action=/admin/channel-test/{ch['id']}><button class=btn2>Test করো</button></form>
+                <form class=inline method=post action=/admin/channel-toggle/{ch['id']}><button class=btng>ON/OFF</button></form>
+                <form class=inline method=post action=/admin/channel-delete/{ch['id']} onsubmit="return confirm('Delete hobe?')"><button class=btnr>Delete</button></form></div></div>"""
+            return f"""<h2>Force Join Channel</h2>
+            <div class=card><form method=post action=/admin/force-join-settings>
+            <div class=switch><label>Force Join ON (join না করলে panel বন্ধ)</label>
+            <input type=checkbox name=force_join_on {'checked' if setting(c,'force_join_on')=='1' else ''}></div>
+            <button class=bigbtn>Save</button></form>
+            <p class=small><b>জরুরি:</b> বটকে প্রতিটা channel-এর <b>Admin</b> করতে হবে, না হলে join check হবে না আর member আটকে যাবে। Channel যোগ করে Test করো — ঠিক থাকলে সবুজ message আসবে। তুমি Admin, তোমাকে আটকাবে না।</p></div>
+            <div class=card><h3>নতুন Channel যোগ করো</h3>
+            <form method=post action=/admin/channel-add>
+            <label>Channel name</label><input name=name required placeholder="যেমন: আমাদের Channel">
+            <label>Channel link / username</label><input name=link required placeholder="https://t.me/yourchannel বা @yourchannel">
+            <label>Private channel হলে Chat ID (public হলে খালি রাখো)</label><input name=chat_id placeholder="-1001234567890">
+            <button class=bigbtn>{icon("plus",17)} Channel যোগ করো</button></form></div>
+            {rows or '<div class=card>এখনো channel যোগ করা হয়নি — channel না থাকলে কেউ আটকাবে না।</div>'}"""
         if tab == "settings":
             return f"""<h2>Site Setting</h2><div class=card><form method=post action=/admin/settings>
             <label>Site name</label><input name=site_name value="{esc(setting(c,'site_name'))}">
@@ -760,8 +1005,10 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
             <p>Bot token: <b>{'সেট আছে' if BOT_TOKEN else 'সেট নেই — Railway env BOT_TOKEN দাও'}</b><br>
             Public URL: <b>{esc(PUBLIC_URL) or 'সেট নেই — Railway env PUBLIC_URL দাও'}</b><br>
             Admin Telegram ID: <b>{esc(ADMIN_TG_ID)}</b></p>
-            <p class=small>Command: /start /app /create /sites /plan /deposit /balance /admin — প্রতিটা command নতুন page খুলবে।
-            Admin Panel শুধু Admin Telegram ID থেকে খুলবে।</p></div>"""
+            <p class=small>Command: /start /app /create /sites /plan /refer /deposit /balance /admin — প্রতিটা command নতুন page খুলবে।
+            Admin Panel শুধু Admin Telegram ID থেকে খুলবে।<br>
+            Manual deposit এলে এই বটে তোমার কাছে message আসবে Approve/Reject বাটনসহ।<br>
+            Force Join-এর জন্য বটকে channel-এর Admin করতে হবে (Force Join page-এ Test আছে)।</p></div>"""
         st = c.execute("""SELECT (SELECT COUNT(*) FROM users) users,(SELECT COUNT(*) FROM sites) sites,
             (SELECT COALESCE(SUM(views),0) FROM sites) views,(SELECT COALESCE(SUM(balance),0) FROM users) bal,
             (SELECT COUNT(*) FROM deposits WHERE status='pending') pend,
@@ -785,6 +1032,8 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
         <div class=card><h3>Quick Control</h3><form method=post action=/admin/quick>
         <div class=switch><label>Auto Deposit (QuickPay)</label><input type=checkbox name=auto_on {'checked' if setting(c,'auto_on')=='1' else ''}></div>
         <div class=switch><label>Manual Deposit</label><input type=checkbox name=manual_on {'checked' if setting(c,'manual_on')=='1' else ''}></div>
+        <div class=switch><label>Refer system</label><input type=checkbox name=refer_on {'checked' if setting(c,'refer_on')=='1' else ''}></div>
+        <div class=switch><label>Force Join Channel</label><input type=checkbox name=force_join_on {'checked' if setting(c,'force_join_on')=='1' else ''}></div>
         <div class=switch><label>Maintenance (member কাজ বন্ধ)</label><input type=checkbox name=maintenance {'checked' if setting(c,'maintenance')=='1' else ''}></div>
         <button class=bigbtn>Save</button></form></div>
         <div class=shortcuts>
@@ -792,6 +1041,8 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
         <a href="/admin?tab=sites"><i class=i2>{icon("globe",19)}</i>সব Sites</a>
         <a href="/admin?tab=plans"><i class=i1>{icon("crown",19)}</i>Plans</a>
         <a href="/admin?tab=plan-sales"><i class=i4>{icon("sales",19)}</i>Plan Sales</a>
+        <a href="/admin?tab=refer"><i class=i5>{icon("gift",19)}</i>Refer Setting</a>
+        <a href="/admin?tab=force-join"><i class=i5>{icon("megaphone",19)}</i>Force Join</a>
         <a href="/admin?tab=deposits"><i class=i5>{icon("banknote",19)}</i>Deposits</a>
         <a href="/admin?tab=auto-deposit"><i class=i3>{icon("bolt",19)}</i>Auto Deposit</a>
         <a href="/admin?tab=manual-deposit"><i class=i4>{icon("card",19)}</i>Manual Deposit</a>
@@ -812,9 +1063,19 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
         return self.redirect("/deposit?err=" + quote(r.get("msg") or "এখনো payment মেলেনি, কিছুক্ষণ পরে আবার VERIFY করো"))
 
     # ---------- POST ----------
+    def do_PUT(self): self.send_html("405", 405)
+    do_DELETE = do_PUT; do_PATCH = do_PUT
     def do_POST(self):
         p = urlparse(self.path).path; raw = self.raw_body(); c = db(); u = self.user()
+        _csrf_ctx.set(self.cookie_token())
+        if raw == b"__TOO_BIG__": return self.send_html("413 — file onek boro", 413)
+        if p not in ("/quickpay/callback", "/api/tg-login"):
+            if not self.rate_ok("post", 120): return self.send_html("429", 429)
+            f0 = self.form(raw)
+            if not u or not hmac.compare_digest(str(f0.get("_csrf", "")), csrf_token()):
+                return self.send_html(page(c, "Security", "<div class=card><h2>আবার চেষ্টা করো</h2><p class=small>Page reload করে আবার করো।</p></div>", u), 403)
         if p == "/quickpay/callback":
+            if not self.rate_ok("callback", 120): return self.send_json({"ok": False}, 429)
             key = setting(c, "quickpay_brand_key")
             sig = self.headers.get("X-QuickPay-Signature", "")
             expect = "sha256=" + hmac.new(key.encode(), raw, hashlib.sha256).hexdigest() if key else ""
@@ -827,12 +1088,18 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
                           (meta.get("deposit_id"), data.get("payment_id"))).fetchone()
             if d and data.get("status") == "paid" and float(data.get("amount", 0)) == float(d["amount"]) \
                and str(meta.get("user_id")) == str(d["user_id"]):
-                credit_once(c, d["id"], "paid"); c.commit()
+                if credit_once(c, d["id"], "paid"):
+                    usr = c.execute("SELECT telegram_id FROM users WHERE id=?", (d["user_id"],)).fetchone()
+                    if usr: tg_notify(usr["telegram_id"], f"<b>Auto Deposit সফল</b>\n{money(d['amount'])} ব্যালেন্সে যোগ হয়েছে।")
+                c.commit()
             c.close(); return self.send_json({"ok": True})
         if p == "/api/tg-login":
+            if not self.rate_ok("tglogin", 30): return self.send_json({"ok": False, "msg": "rate"}, 429)
             if not BOT_TOKEN: return self.send_json({"ok": False, "msg": "bot token nai"})
-            try: init = json.loads(raw.decode()).get("initData", "")
-            except Exception: init = ""
+            try:
+                payload = json.loads(raw.decode()); init = payload.get("initData", "")
+                start_param = str(payload.get("start_param", "") or "")
+            except Exception: init, start_param = "", ""
             pairs = dict(x.split("=", 1) for x in init.split("&") if "=" in x)
             from urllib.parse import unquote
             pairs = {k: unquote(v) for k, v in pairs.items()}
@@ -842,29 +1109,46 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
             calc = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
             if not got or not hmac.compare_digest(got, calc):
                 return self.send_json({"ok": False, "msg": "initData bhul"}, 401)
+            try:
+                if abs(int(time.time()) - int(pairs.get("auth_date", 0))) > 86400:
+                    return self.send_json({"ok": False, "msg": "initData purono"}, 401)
+            except Exception:
+                return self.send_json({"ok": False, "msg": "initData bhul"}, 401)
             try: tg = json.loads(pairs.get("user", "{}"))
             except Exception: tg = {}
             if not tg.get("id"): return self.send_json({"ok": False}, 400)
-            email = f"tg{tg['id']}@telegram.local"
-            r = c.execute("SELECT * FROM users WHERE telegram_id=?", (str(tg["id"]),)).fetchone()
-            if not r:
-                c.execute("INSERT INTO users(email,pass,created,telegram_id,name) VALUES(?,?,?,?,?)",
-                          (email, hashpw(secrets.token_hex(16)), int(time.time()), str(tg["id"]),
-                           (tg.get("first_name", "") + " " + tg.get("last_name", "")).strip()))
-                c.commit(); r = c.execute("SELECT * FROM users WHERE telegram_id=?", (str(tg["id"]),)).fetchone()
+            ref_code = start_param[4:] if start_param.startswith("ref_") else ""
+            r, _new = ensure_tg_user(c, tg["id"],
+                (tg.get("first_name", "") + " " + tg.get("last_name", "")).strip(), ref_code)
             if r["banned"]: return self.send_json({"ok": False, "msg": "banned"}, 403)
-            tok = secrets.token_hex(24)
-            c.execute("INSERT INTO sessions VALUES(?,?,?)", (tok, r["id"], int(time.time()))); c.commit(); c.close()
+            tok = secrets.token_hex(32)
+            c.execute("INSERT INTO sessions VALUES(?,?,?)",
+                      (hashlib.sha256(tok.encode()).hexdigest(), r["id"], int(time.time())))
+            c.execute("DELETE FROM sessions WHERE created<?", (int(time.time()) - 30 * 86400,))
+            c.commit(); c.close()
             b = json.dumps({"ok": True}).encode()
+            secure = "; Secure" if (PUBLIC_URL.startswith("https://") or
+                                     self.headers.get("X-Forwarded-Proto") == "https") else ""
             self.send_response(200); self.send_header("Content-Type", "application/json")
-            self.send_header("Set-Cookie", f"token={tok}; Path=/; HttpOnly; SameSite=Lax")
+            self.send_header("Set-Cookie", f"token={tok}; Path=/; HttpOnly; SameSite=Lax{secure}")
             self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b); return
         f = self.form(raw)
         if p in ("/login", "/register"):
             return self.redirect("/?err=" + quote("Registration/Login নেই — Mini Bot থেকে /start দাও"))
         if not u: return self.redirect("/?err=" + quote("Mini Bot থেকে /start দিয়ে খোলো"))
+        if u["banned"] and not is_admin(u): return self.send_html("403 — আইডি ব্যান", 403)
+        if not p.startswith("/admin/") and force_join_missing(c, u):
+            return self.redirect("/?err=" + quote("আগে channel join করো"))
         maint = setting(c, "maintenance") == "1" and not is_admin(u)
+        # member site toggle/delete (POST-only, CSRF checked)
+        m = re.match(r"^/(toggle|delete)/(.+)$", p)
+        if m:
+            act, sid = m.groups()
+            if act == "toggle": c.execute("UPDATE sites SET enabled=1-enabled WHERE id=? AND user_id=?", (sid, u["id"]))
+            else: c.execute("DELETE FROM sites WHERE id=? AND user_id=?", (sid, u["id"]))
+            c.commit(); c.close(); return self.redirect("/sites?msg=" + quote("হয়ে গেছে"))
         if p == "/create" or p.startswith("/edit/"):
+            if not self.rate_ok("create", 30): return self.redirect("/create?err=" + quote("একটু পরে আবার চেষ্টা করো"))
             if maint: return self.redirect("/create?err=" + quote("Maintenance চলছে, পরে চেষ্টা করো"))
             html_code = f.get("html", ""); name = re.sub(r"[<>]", "", f.get("name", "Page"))[:80] or "Page"
             maxkb = int(float(setting(c, "max_html_kb") or 512))
@@ -880,8 +1164,8 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
                 n = c.execute("SELECT COUNT(*) n FROM sites WHERE user_id=?", (u["id"],)).fetchone()["n"]
                 if pi["sites"] and n >= pi["sites"]:
                     c.close(); return self.redirect("/plan?err=" + quote(f"তোমার plan-এ {pi['sites']}টা সাইটের limit শেষ, বড় plan কিনো"))
-            sid = secrets.token_hex(4)
-            while c.execute("SELECT id FROM sites WHERE id=?", (sid,)).fetchone(): sid = secrets.token_hex(4)
+            sid = secrets.token_hex(6)
+            while c.execute("SELECT id FROM sites WHERE id=?", (sid,)).fetchone(): sid = secrets.token_hex(6)
             c.execute("INSERT INTO sites(id,user_id,name,html,created) VALUES(?,?,?,?,?)", (sid, u["id"], name, html_code, int(time.time())))
             c.commit(); c.close()
             return self.redirect("/sites?msg=" + quote(f"লিংক তৈরি: /s/{sid}"))
@@ -900,12 +1184,17 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
                       (pl["id"], pl["name"], until, pl["site_limit"], u["id"]))
             c.execute("INSERT INTO plan_sales(user_id,plan_id,plan_name,price,days,site_limit,created) VALUES(?,?,?,?,?,?,?)",
                       (u["id"], pl["id"], pl["name"], price, pl["days"], pl["site_limit"], now))
+            ref_tg, ref_amt = refer_reward(c, u, price)
             c.commit(); c.close()
+            if ref_tg and ref_amt:
+                tg_notify(ref_tg, f"<b>Refer আয় হয়েছে!</b>\nতোমার refer করা member plan কিনেছে।\n{money(ref_amt)} তোমার ব্যালেন্সে যোগ হয়েছে।")
             return self.redirect("/plan?msg=" + quote(f"{pl['name']} plan চালু হয়েছে, এখন hosting করতে পারবে"))
         if p in ("/deposit/manual", "/deposit/auto"):
+            if not self.rate_ok("deposit", 15): return self.redirect("/deposit?err=" + quote("একটু পরে আবার চেষ্টা করো"))
             if maint: return self.redirect("/deposit?err=" + quote("Maintenance চলছে"))
             try: amount = float(str(f.get("amount", "0")).replace(",", ""))
             except Exception: amount = 0
+            if not math.isfinite(amount): amount = 0
             method = f.get("method", "bkash")
             if method not in ("bkash", "nagad", "rocket"): method = "bkash"
             lo, hi = float(setting(c, "deposit_min") or 0), float(setting(c, "deposit_max") or 0)
@@ -917,9 +1206,17 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
                 if not trx: return self.redirect("/deposit?err=" + quote("TrxID দাও"))
                 if c.execute("SELECT id FROM deposits WHERE trx_id=? AND status IN ('pending','approved','paid')", (trx,)).fetchone():
                     return self.redirect("/deposit?err=" + quote("এই TrxID আগেই দেওয়া হয়েছে"))
-                c.execute("INSERT INTO deposits(user_id,kind,method,amount,trx_id,created) VALUES(?,?,?,?,?,?)",
+                cur = c.execute("INSERT INTO deposits(user_id,kind,method,amount,trx_id,created) VALUES(?,?,?,?,?,?)",
                           (u["id"], "manual", method, amount, trx, int(time.time())))
-                c.commit(); c.close()
+                dep_id = cur.lastrowid; c.commit(); c.close()
+                kb = [[{"text": "Approve", "callback_data": f"dep_approve_{dep_id}"},
+                       {"text": "Reject", "callback_data": f"dep_reject_{dep_id}"}]]
+                if PUBLIC_URL.startswith("https://"):
+                    kb.append([{"text": "Admin Panel খোলো", "web_app": {"url": PUBLIC_URL + "/admin?tab=deposits"}}])
+                tg_notify(ADMIN_TG_ID,
+                    f"<b>নতুন Manual Deposit</b>\nMember: {esc(u['name'] or 'Member')} (ID: {esc(u['telegram_id'] or u['id'])})\n"
+                    f"Amount: <b>{money(amount)}</b> · {esc(method.title())}\nTrxID: <code>{esc(trx)}</code>\nDeposit #{dep_id}",
+                    kb)
                 return self.redirect("/deposit?msg=" + quote("Manual deposit পাঠানো হয়েছে, Admin approve করলে ব্যালেন্স যোগ হবে"))
             if setting(c, "auto_on") != "1": return self.redirect("/deposit?err=" + quote("Auto deposit বন্ধ"))
             key = setting(c, "quickpay_brand_key")
@@ -950,7 +1247,7 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
                 else: c.execute("UPDATE users SET balance=? WHERE id=?", (max(0, amt), uid))
                 c.commit(); c.close(); return self.redirect("/admin?tab=users&msg=" + quote("Balance update হয়েছে"))
             if p == "/admin/quick":
-                for k in ("auto_on", "manual_on", "maintenance"):
+                for k in ("auto_on", "manual_on", "maintenance", "refer_on", "force_join_on"):
                     set_setting(c, k, "1" if f.get(k) else "0")
                 c.commit(); c.close(); return self.redirect("/admin?msg=" + quote("Save হয়েছে"))
             if p == "/admin/settings":
@@ -987,6 +1284,50 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
                           (pl["id"], pl["name"], until, pl["site_limit"], usr["id"]))
                 c.commit(); c.close()
                 return self.redirect("/admin?tab=users&msg=" + quote(f"{pl['name']} plan দেওয়া হয়েছে"))
+            if p == "/admin/refer-settings":
+                set_setting(c, "refer_on", "1" if f.get("refer_on") else "0")
+                try:
+                    set_setting(c, "refer_bonus", str(max(0.0, float(f.get("refer_bonus") or 0))))
+                    set_setting(c, "refer_percent", str(max(0.0, min(100.0, float(f.get("refer_percent") or 0)))))
+                except Exception:
+                    c.close(); return self.redirect("/admin?tab=refer&err=" + quote("Bonus/percent সংখ্যায় দাও"))
+                c.commit(); c.close(); return self.redirect("/admin?tab=refer&msg=" + quote("Save হয়েছে"))
+            if p == "/admin/force-join-settings":
+                set_setting(c, "force_join_on", "1" if f.get("force_join_on") else "0")
+                c.commit(); _join_cache.clear(); c.close()
+                return self.redirect("/admin?tab=force-join&msg=" + quote("Save হয়েছে"))
+            if p == "/admin/channel-add":
+                name = re.sub(r"[<>]", "", f.get("name", "Channel"))[:80] or "Channel"
+                link = f.get("link", "").strip(); chat_id = f.get("chat_id", "").strip()
+                uname = ""
+                m2 = re.search(r"(?:t\.me/|@)([A-Za-z0-9_]{4,})", link)
+                if m2: uname = m2.group(1)
+                if not chat_id and uname: chat_id = "@" + uname
+                if not link.startswith("http") and uname: link = "https://t.me/" + uname
+                if not chat_id or not link.startswith("https://t.me/"):
+                    c.close(); return self.redirect("/admin?tab=force-join&err=" + quote("ঠিক channel link দাও, যেমন https://t.me/yourchannel"))
+                c.execute("INSERT INTO channels(name,link,chat_id,created) VALUES(?,?,?,?)",
+                          (name, link, chat_id, int(time.time())))
+                c.commit(); _join_cache.clear(); c.close()
+                return self.redirect("/admin?tab=force-join&msg=" + quote("Channel যোগ হয়েছে — এখন Test করো, বট channel-এর Admin আছে কিনা"))
+            m = re.match(r"^/admin/channel-(toggle|delete|test)/(.+)$", p)
+            if m:
+                act, ident = m.groups()
+                if act == "toggle": c.execute("UPDATE channels SET enabled=1-enabled WHERE id=?", (ident,))
+                elif act == "delete": c.execute("DELETE FROM channels WHERE id=?", (ident,))
+                else:
+                    ch = c.execute("SELECT * FROM channels WHERE id=?", (ident,)).fetchone(); c.close()
+                    if not ch: return self.redirect("/admin?tab=force-join&err=" + quote("Channel পাওয়া যায়নি"))
+                    r = tg_api("getChatMember", {"chat_id": ch["chat_id"], "user_id": int(ADMIN_TG_ID)})
+                    if r.get("ok"):
+                        st = (r.get("result") or {}).get("status", "")
+                        return self.redirect("/admin?tab=force-join&msg=" + quote(
+                            f"Test ঠিক আছে — বট channel check করতে পারছে, তোমার status: {st}"))
+                    desc = str(r.get("description", ""))[:160]
+                    return self.redirect("/admin?tab=force-join&err=" + quote(
+                        f"Test fail: {desc} — বটকে channel-এর Admin করো, link/Chat ID ঠিক আছে কিনা দেখো"))
+                c.commit(); _join_cache.clear(); c.close()
+                return self.redirect("/admin?tab=force-join&msg=" + quote("হয়ে গেছে"))
             if p in ("/admin/deposit-settings", "/admin/check-key"):
                 new_key = re.sub(r"\s+", "", f.get("brand_key", ""))
                 if p == "/admin/check-key":
@@ -1011,7 +1352,7 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
                     set_setting(c, "auto_on", "1" if f.get("auto_on") else "0")
                 c.commit(); c.close()
                 return self.redirect(f"/admin?tab={f.get('tab','auto-deposit')}&msg=" + quote("Save হয়েছে"))
-            m = re.match(r"^/admin/(ban|del-user|toggle-site|del-site|dep-approve|dep-reject)/(.+)$", p)
+            m = re.match(r"^/admin/(ban|del-user|toggle-site|del-site|dep-approve|dep-reject|plan-delete)/(.+)$", p)
             if m:
                 act, ident = m.groups()
                 if act == "ban": c.execute("UPDATE users SET banned=1-banned WHERE id=? AND (telegram_id IS NULL OR telegram_id!=?)", (ident, str(ADMIN_TG_ID)))
@@ -1022,9 +1363,21 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
                     c.execute("DELETE FROM users WHERE id=? AND (telegram_id IS NULL OR telegram_id!=?)", (ident, str(ADMIN_TG_ID)))
                 elif act == "toggle-site": c.execute("UPDATE sites SET enabled=1-enabled WHERE id=?", (ident,))
                 elif act == "del-site": c.execute("DELETE FROM sites WHERE id=?", (ident,))
-                elif act == "dep-approve": credit_once(c, int(ident), "approved")
-                elif act == "dep-reject":
-                    c.execute("UPDATE deposits SET status='rejected' WHERE id=? AND credited=0", (ident,))
+                elif act == "plan-delete": c.execute("DELETE FROM plans WHERE id=?", (ident,))
+                elif act in ("dep-approve", "dep-reject"):
+                    d = c.execute("SELECT * FROM deposits WHERE id=?", (ident,)).fetchone()
+                    done = False
+                    if d and act == "dep-approve": done = credit_once(c, int(ident), "approved")
+                    elif d:
+                        done = bool(c.execute("UPDATE deposits SET status='rejected' WHERE id=? AND credited=0 AND status='pending'",
+                                              (ident,)).rowcount)
+                    if d and done:
+                        usr = c.execute("SELECT telegram_id FROM users WHERE id=?", (d["user_id"],)).fetchone()
+                        if usr:
+                            tg_notify(usr["telegram_id"],
+                                f"<b>Manual Deposit {'সফল' if act=='dep-approve' else 'Reject হয়েছে'}</b>\n"
+                                + (f"{money(d['amount'])} ব্যালেন্সে যোগ হয়েছে।" if act == "dep-approve"
+                                   else "টাকা পাঠিয়ে থাকলে সঠিক TrxID দিয়ে আবার দাও / সাপোর্টে বলো।"))
                 c.commit(); c.close()
                 tab = {"ban": "users", "del-user": "users", "toggle-site": "sites", "del-site": "sites", "plan-delete": "plans"}.get(act, "deposits")
                 return self.redirect(f"/admin?tab={tab}&msg=" + quote("হয়ে গেছে"))
@@ -1040,19 +1393,22 @@ def tg_api(method, payload):
 
 def bot_loop():
     if not BOT_TOKEN: return
+    me = tg_api("getMe", {})
+    if me.get("ok") and (me.get("result") or {}).get("username"):
+        c = db(); set_setting(c, "bot_username", me["result"]["username"]); c.commit(); c.close()
     if PUBLIC_URL.startswith("https://"):
         tg_api("setChatMenuButton", {"menu_button": {"type": "web_app", "text": "Open App",
                                                      "web_app": {"url": PUBLIC_URL + "/"}}})
         tg_api("setMyCommands", {"commands": [
             {"command": "start", "description": "শুরু করো"}, {"command": "app", "description": "Member Panel"},
             {"command": "create", "description": "নতুন লিংক"}, {"command": "sites", "description": "আমার সাইট"},
-            {"command": "plan", "description": "Plan কিনো"},
+            {"command": "plan", "description": "Plan কিনো"}, {"command": "refer", "description": "Refer করে আয়"},
             {"command": "deposit", "description": "ডিপোজিট"}, {"command": "balance", "description": "ব্যালেন্স"},
             {"command": "admin", "description": "Admin Panel"}]})
     offset = 0
     pages = {"/start": ("/", "Member Panel খোলো"), "/app": ("/", "Member Panel খোলো"),
              "/create": ("/create", "নতুন লিংক বানাও"), "/sites": ("/sites", "আমার সাইট"),
-             "/plan": ("/plan", "Plan কিনো"),
+             "/plan": ("/plan", "Plan কিনো"), "/refer": ("/refer", "Refer Link দেখো"),
              "/deposit": ("/deposit", "ডিপোজিট করো"), "/balance": ("/profile", "ব্যালেন্স দেখো"),
              "/admin": ("/admin", "Admin Panel খোলো")}
     while True:
@@ -1060,11 +1416,60 @@ def bot_loop():
             r = tg_api("getUpdates", {"offset": offset, "timeout": 25})
             for upd in r.get("result", []):
                 offset = upd["update_id"] + 1
+                cb = upd.get("callback_query") or {}
+                if cb:
+                    frm = str((cb.get("from") or {}).get("id", ""))
+                    data = cb.get("data", "")
+                    chat_id = ((cb.get("message") or {}).get("chat") or {}).get("id")
+                    if frm != str(ADMIN_TG_ID):
+                        tg_api("answerCallbackQuery", {"callback_query_id": cb["id"],
+                                                       "text": "শুধু Admin পারবে", "show_alert": True}); continue
+                    mdep = re.match(r"^dep_(approve|reject)_(\d+)$", data)
+                    if mdep:
+                        act, dep_id = mdep.groups(); c = db()
+                        d = c.execute("SELECT * FROM deposits WHERE id=?", (int(dep_id),)).fetchone()
+                        done, note = False, "Deposit পাওয়া যায়নি / আগেই শেষ"
+                        if d and act == "approve":
+                            done = credit_once(c, int(dep_id), "approved")
+                            note = f"Approve হয়েছে, {money(d['amount'])} credit হয়েছে" if done else "আগেই credit হয়েছে"
+                        elif d:
+                            done = bool(c.execute("UPDATE deposits SET status='rejected' WHERE id=? AND credited=0 AND status='pending'",
+                                                  (int(dep_id),)).rowcount)
+                            note = "Reject হয়েছে" if done else "আগেই শেষ হয়ে গেছে"
+                        usr = c.execute("SELECT telegram_id FROM users WHERE id=?", (d["user_id"],)).fetchone() if d else None
+                        c.commit(); c.close()
+                        tg_api("answerCallbackQuery", {"callback_query_id": cb["id"], "text": note, "show_alert": True})
+                        if chat_id and d:
+                            tg_api("sendMessage", {"chat_id": chat_id, "parse_mode": "HTML",
+                                "text": f"<b>Manual Deposit #{dep_id}</b> — {note}"})
+                        if usr and done:
+                            tg_notify(usr["telegram_id"],
+                                f"<b>Manual Deposit {'সফল' if act=='approve' else 'Reject হয়েছে'}</b>\n"
+                                + (f"{money(d['amount'])} ব্যালেন্সে যোগ হয়েছে।" if act == "approve"
+                                   else "টাকা পাঠিয়ে থাকলে সঠিক TrxID দিয়ে আবার দাও / সাপোর্টে বলো।"))
+                    continue
                 m = upd.get("message") or {}
                 chat = (m.get("chat") or {}).get("id"); text = (m.get("text") or "").strip()
                 if not chat or not text.startswith("/"): continue
                 cmd = text.split()[0].split("@")[0].lower()
                 if cmd not in pages: cmd = "/start"
+                # user record + refer attribution (notun user hole)
+                frm = m.get("from") or {}
+                ref_code = ""
+                parts = text.split()
+                if cmd == "/start" and len(parts) > 1 and parts[1].startswith("ref_"):
+                    ref_code = parts[1][4:]
+                c = db()
+                usr, _new = ensure_tg_user(c, frm.get("id"),
+                    ((frm.get("first_name", "") + " " + frm.get("last_name", "")).strip()), ref_code)
+                missing = force_join_missing(c, usr, fresh=True) if cmd in ("/start", "/app") else []
+                c.close()
+                if missing and PUBLIC_URL.startswith("https://"):
+                    kb = [[{"text": f"Join: {ch['name']}", "url": ch["link"]}] for ch in missing]
+                    kb.append([{"text": "Join করেছি — Panel খোলো", "web_app": {"url": PUBLIC_URL + "/?recheck=1"}}])
+                    tg_api("sendMessage", {"chat_id": chat, "parse_mode": "HTML",
+                        "text": "<b>আগে Channel Join করো</b>\nনিচের channel গুলোতে join না করলে panel ব্যবহার করা যাবে না। Join করে Panel খোলো।",
+                        "reply_markup": {"inline_keyboard": kb}}); continue
                 path, label = pages[cmd]
                 if cmd == "/admin" and str((m.get("from") or {}).get("id")) != str(ADMIN_TG_ID):
                     tg_api("sendMessage", {"chat_id": chat, "text": "Admin Panel শুধু Admin-এর জন্য।"}); continue
@@ -1077,7 +1482,8 @@ def bot_loop():
                           [{"text": "আমার সাইট", "web_app": {"url": PUBLIC_URL + "/sites"}},
                            {"text": "Plan কিনো", "web_app": {"url": PUBLIC_URL + "/plan"}}],
                           [{"text": "ডিপোজিট", "web_app": {"url": PUBLIC_URL + "/deposit"}},
-                           {"text": "প্রোফাইল", "web_app": {"url": PUBLIC_URL + "/profile"}}]]
+                           {"text": "Refer আয়", "web_app": {"url": PUBLIC_URL + "/refer"}}],
+                          [{"text": "প্রোফাইল", "web_app": {"url": PUBLIC_URL + "/profile"}}]]
                     if str((m.get("from") or {}).get("id")) == str(ADMIN_TG_ID):
                         kb.append([{"text": "Admin Panel", "web_app": {"url": PUBLIC_URL + "/admin"}}])
                 tg_api("sendMessage", {"chat_id": chat,
