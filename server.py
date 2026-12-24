@@ -15,9 +15,8 @@ PORT = int(os.environ.get("PORT", "8080"))
 DATA = os.environ.get("DATA_DIR", "/data" if os.path.isdir("/data") else os.path.join(os.path.dirname(__file__), "data"))
 os.makedirs(DATA, exist_ok=True)
 DB = os.path.join(DATA, "hosting.db")
-ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL", "admin@hosting.local").lower()
-ADMIN_PASS = os.environ.get("ADMIN_PASSWORD", "admin12345")
-ADMIN_TG_ID = os.environ.get("ADMIN_TELEGRAM_ID", "5742494294")
+# Admin-er kono password nai: shudhu mini bot theke Telegram ID mille Admin.
+ADMIN_TG_ID = os.environ.get("ADMIN_TELEGRAM_ID", "5742494294").strip()
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 if not PUBLIC_URL and os.environ.get("RAILWAY_PUBLIC_DOMAIN"):
@@ -54,7 +53,27 @@ def money(v):
     v = float(v or 0); return f"৳{v:,.2f}".replace(".00", "")
 def esc(v): return htmlmod.escape(str(v if v is not None else ""), quote=True)
 def is_admin(u):
-    return bool(u) and (u["email"] == ADMIN_EMAIL or (u["telegram_id"] and str(u["telegram_id"]) == str(ADMIN_TG_ID)))
+    return bool(u) and bool(u["telegram_id"]) and str(u["telegram_id"]) == str(ADMIN_TG_ID)
+
+def migrate_legacy_admin(c):
+    """Purono email/password admin account thakle password login bondho kore
+    data Telegram admin account-e niye jay. Admin ekhon shudhu Telegram ID."""
+    legacy = c.execute("SELECT * FROM users WHERE email='admin@hosting.local'").fetchone()
+    if not legacy: return
+    tg = c.execute("SELECT * FROM users WHERE telegram_id=? OR email=?",
+                   (str(ADMIN_TG_ID), f"tg{ADMIN_TG_ID}@telegram.local")).fetchone()
+    c.execute("DELETE FROM sessions WHERE user_id=?", (legacy["id"],))
+    if tg and tg["id"] != legacy["id"]:
+        c.execute("UPDATE sites SET user_id=? WHERE user_id=?", (tg["id"], legacy["id"]))
+        c.execute("UPDATE deposits SET user_id=? WHERE user_id=?", (tg["id"], legacy["id"]))
+        c.execute("UPDATE users SET balance=balance+?,telegram_id=? WHERE id=?",
+                  (legacy["balance"] or 0, str(ADMIN_TG_ID), tg["id"]))
+        c.execute("DELETE FROM users WHERE id=?", (legacy["id"],))
+    else:
+        c.execute("UPDATE users SET email=?,telegram_id=?,pass=? WHERE id=?",
+                  (f"tg{ADMIN_TG_ID}@telegram.local", str(ADMIN_TG_ID),
+                   hashpw(secrets.token_hex(32)), legacy["id"]))
+    c.commit()
 
 def credit_once(c, dep_id, status):
     """Ekbar-i balance credit. True hole credit holo."""
@@ -178,7 +197,7 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
     def need_login(self, c):
         return self.send_html(page(c, "Login", """<div class=card><h2>Login / Register</h2>
-        <p class=small>Telegram mini bot থেকে খুললে auto login হবে। ওয়েব থেকে email দিয়ে ঢোকো।</p>
+        <p class=small>Telegram mini bot থেকে খুললে auto login হবে। ওয়েব থেকে email দিয়ে ঢোকো। Admin-এর কোনো password নেই — Admin Panel শুধু mini bot থেকে Admin Telegram ID দিয়ে খুলবে।</p>
         <form method=post action=/login><label>Email</label><input name=email required>
         <label>Password</label><input name=password type=password required>
         <button>Login</button> <button class=btn2 formaction=/register>Register</button></form></div>"""))
@@ -293,18 +312,18 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
             return self.send_html(page(c, "Profile", body, u, "profile", msg=msg, err=err))
         if p == "/admin":
             if not is_admin(u):
-                return self.send_html(page(c, "Admin", "<div class=card><h2>শুধু Admin ঢুকতে পারবে</h2></div>", u, "admin"), 403)
+                return self.send_html(page(c, "Admin", "<div class=card><h2>শুধু Admin ঢুকতে পারবে</h2><p class=small>Admin-এর password নেই। Mini bot থেকে /admin দিলে Admin Telegram ID মিললেই Panel খুলবে।</p></div>", u, "admin"), 403)
             return self.send_html(page(c, "Admin Panel", self.admin_body(c, q.get("tab", "dash")), u, q.get("tab", "dash"), admin=True, msg=msg, err=err))
         m = re.match(r"^/admin/(ban|del-user|toggle-site|del-site|dep-approve|dep-reject)/(.+)$", p)
         if m:
             if not is_admin(u): return self.send_html("403", 403)
             act, ident = m.groups()
-            if act == "ban": c.execute("UPDATE users SET banned=1-banned WHERE id=?", (ident,))
+            if act == "ban": c.execute("UPDATE users SET banned=1-banned WHERE id=? AND (telegram_id IS NULL OR telegram_id!=?)", (ident, str(ADMIN_TG_ID)))
             elif act == "del-user":
                 c.execute("DELETE FROM sites WHERE user_id=?", (ident,))
                 c.execute("DELETE FROM deposits WHERE user_id=?", (ident,))
                 c.execute("DELETE FROM sessions WHERE user_id=?", (ident,))
-                c.execute("DELETE FROM users WHERE id=? AND email!=?", (ident, ADMIN_EMAIL))
+                c.execute("DELETE FROM users WHERE id=? AND (telegram_id IS NULL OR telegram_id!=?)", (ident, str(ADMIN_TG_ID)))
             elif act == "toggle-site": c.execute("UPDATE sites SET enabled=1-enabled WHERE id=?", (ident,))
             elif act == "del-site": c.execute("DELETE FROM sites WHERE id=?", (ident,))
             elif act == "dep-approve": credit_once(c, int(ident), "approved")
@@ -462,6 +481,8 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
             email = f.get("email", "").strip().lower(); pw = f.get("password", "")
             if not email or len(pw) < 4: return self.redirect("/?err=" + quote("Email/password ঠিক করে দাও"))
             if p == "/register":
+                if email == "admin@hosting.local" or email.endswith("@telegram.local"):
+                    return self.redirect("/?err=" + quote("এই email ব্যবহার করা যাবে না"))
                 try:
                     c.execute("INSERT INTO users(email,pass,created) VALUES(?,?,?)", (email, hashpw(pw), int(time.time()))); c.commit()
                 except Exception: return self.redirect("/?err=" + quote("এই email আগেই আছে, Login করো"))
@@ -568,12 +589,12 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
             m = re.match(r"^/admin/(ban|del-user|toggle-site|del-site|dep-approve|dep-reject)/(.+)$", p)
             if m:
                 act, ident = m.groups()
-                if act == "ban": c.execute("UPDATE users SET banned=1-banned WHERE id=?", (ident,))
+                if act == "ban": c.execute("UPDATE users SET banned=1-banned WHERE id=? AND (telegram_id IS NULL OR telegram_id!=?)", (ident, str(ADMIN_TG_ID)))
                 elif act == "del-user":
                     c.execute("DELETE FROM sites WHERE user_id=?", (ident,))
                     c.execute("DELETE FROM deposits WHERE user_id=?", (ident,))
                     c.execute("DELETE FROM sessions WHERE user_id=?", (ident,))
-                    c.execute("DELETE FROM users WHERE id=? AND email!=?", (ident, ADMIN_EMAIL))
+                    c.execute("DELETE FROM users WHERE id=? AND (telegram_id IS NULL OR telegram_id!=?)", (ident, str(ADMIN_TG_ID)))
                 elif act == "toggle-site": c.execute("UPDATE sites SET enabled=1-enabled WHERE id=?", (ident,))
                 elif act == "del-site": c.execute("DELETE FROM sites WHERE id=?", (ident,))
                 elif act == "dep-approve": credit_once(c, int(ident), "approved")
@@ -630,10 +651,7 @@ def bot_loop():
             time.sleep(3)
 
 if __name__ == "__main__":
-    c = db()
-    if not c.execute("SELECT id FROM users WHERE email=?", (ADMIN_EMAIL,)).fetchone():
-        c.execute("INSERT INTO users(email,pass,created) VALUES(?,?,?)", (ADMIN_EMAIL, hashpw(ADMIN_PASS), int(time.time()))); c.commit()
-    c.close()
+    c = db(); migrate_legacy_admin(c); c.close()
     threading.Thread(target=bot_loop, daemon=True).start()
     print(f"HTML Hosting on {PORT}, data {DATA}, bot {'on' if BOT_TOKEN else 'off'}")
     ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()

@@ -16,15 +16,17 @@ link price, maintenance), Mini Bot status.
 
 **Telegram Mini Bot:** command dile notun page khule —
 `/start /app /create /sites /deposit /balance /admin`.
-Mini app theke auto login (initData verify). Admin Panel shudhu
-`ADMIN_TELEGRAM_ID` theke khulbe.
+Mini app theke auto login (initData verify). **Admin-er kono password nai** —
+Admin Panel shudhu mini bot theke `ADMIN_TELEGRAM_ID` mille khulbe,
+email/password diye admin login hobe na. Purono email/password admin
+account thakle server start-e tar password login bondho hoye data
+Telegram admin account-e chole jabe.
 
 ## Railway env
 - `BOT_TOKEN` — BotFather theke bot token (chat-e dibe na, Railway env-e bosao)
 - `PUBLIC_URL` — deploy-er por Railway domain, jemon `https://xxx.up.railway.app`
   (na dile `RAILWAY_PUBLIC_DOMAIN` theke nije nibe)
-- `ADMIN_TELEGRAM_ID` — admin-er Telegram ID
-- `ADMIN_EMAIL` / `ADMIN_PASSWORD` — web admin login
+- `ADMIN_TELEGRAM_ID` — admin-er Telegram ID (na dile default admin ID thakbe)
 - Volume `/data` lagao, jate database na hare.
 
 QuickPay Brand Key Admin Panel → Deposit Setting-e bosao (SMS Secret na).
