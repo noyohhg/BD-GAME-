@@ -50,7 +50,8 @@ def db():
                      ("plan_id", "INT"), ("plan_name", "TEXT DEFAULT ''"),
                      ("plan_until", "INT DEFAULT 0"), ("plan_sites", "INT DEFAULT 0"),
                      ("ref_code", "TEXT"), ("referred_by", "INT"),
-                     ("refer_earned", "REAL DEFAULT 0")]:
+                     ("refer_earned", "REAL DEFAULT 0"),
+                     ("photo_url", "TEXT DEFAULT ''"), ("username", "TEXT DEFAULT ''")]:
         if col not in cols: c.execute(f"ALTER TABLE users ADD COLUMN {col} {typ}")
     c.execute("""CREATE TABLE IF NOT EXISTS channels(id INTEGER PRIMARY KEY,name TEXT,link TEXT,
         chat_id TEXT,enabled INT DEFAULT 1,created INT)""")
@@ -91,24 +92,28 @@ def gen_ref_code(c):
         code = secrets.token_hex(4).upper()
         if not c.execute("SELECT id FROM users WHERE ref_code=?", (code,)).fetchone(): return code
 
-def ensure_tg_user(c, tg_id, name="", ref_code=""):
+def ensure_tg_user(c, tg_id, name="", ref_code="", photo_url="", username=""):
     """Mini bot / tg-login theke user banay. Notun user hole refer boshe (self-refer na)."""
     tg_id = str(tg_id)
     r = c.execute("SELECT * FROM users WHERE telegram_id=?", (tg_id,)).fetchone()
     if r:
-        if name and not r["name"]:
-            c.execute("UPDATE users SET name=? WHERE id=?", (name, r["id"])); c.commit()
-            r = c.execute("SELECT * FROM users WHERE id=?", (r["id"],)).fetchone()
-        return r, False
+        # Protibar Telegram theke name/pic/username update (pic bodlale panel-eo bodlabe)
+        photo_url = photo_url if str(photo_url or "").startswith("https://") else ""
+        c.execute("""UPDATE users SET name=CASE WHEN ?!='' THEN ? ELSE name END,
+                     photo_url=CASE WHEN ?!='' THEN ? ELSE photo_url END,
+                     username=CASE WHEN ?!='' THEN ? ELSE username END WHERE id=?""",
+                  (name, name, photo_url, photo_url, username, username, r["id"])); c.commit()
+        return c.execute("SELECT * FROM users WHERE id=?", (r["id"],)).fetchone(), False
     referred_by = None
     ref_code = re.sub(r"[^A-Za-z0-9]", "", str(ref_code or "")).upper()
     if ref_code and setting(c, "refer_on") == "1":
         ref = c.execute("SELECT * FROM users WHERE ref_code=?", (ref_code,)).fetchone()
         if ref and str(ref["telegram_id"] or "") != tg_id: referred_by = ref["id"]
-    c.execute("""INSERT INTO users(email,pass,created,telegram_id,name,ref_code,referred_by)
-                 VALUES(?,?,?,?,?,?,?)""",
+    photo_url = photo_url if str(photo_url or "").startswith("https://") else ""
+    c.execute("""INSERT INTO users(email,pass,created,telegram_id,name,ref_code,referred_by,photo_url,username)
+                 VALUES(?,?,?,?,?,?,?,?,?)""",
               (f"tg{tg_id}@telegram.local", hashpw(secrets.token_hex(16)), int(time.time()),
-               tg_id, name or "Member", gen_ref_code(c), referred_by))
+               tg_id, name or "Member", gen_ref_code(c), referred_by, photo_url, username or ""))
     c.commit()
     return c.execute("SELECT * FROM users WHERE telegram_id=?", (tg_id,)).fetchone(), True
 
@@ -268,7 +273,7 @@ CSS = """
 body{margin:0;background:#f4f7ff;color:#12244d;min-height:100vh}
 .wrap{max-width:560px;margin:auto;padding:14px 14px 96px}
 .top{display:flex;align-items:center;gap:11px;background:#fff;border:1px solid #e3ebff;border-radius:22px;padding:13px 15px;margin-bottom:13px;box-shadow:0 4px 18px rgba(20,50,120,.07)}
-.avatar{width:48px;height:48px;border-radius:15px;background:linear-gradient(135deg,#e2136e,#f5a623);color:#fff;display:grid;place-items:center;font-weight:700;font-size:21px;flex:none;box-shadow:0 6px 14px rgba(226,19,110,.3)}
+.avatar{width:52px;height:52px;overflow:hidden}.avatar img{width:100%;height:100%;object-fit:cover;display:block}.welc{font-size:13px;color:#155eef;font-weight:600;line-height:1.3}.avatar{width:52px;height:52px;border-radius:15px;background:linear-gradient(135deg,#e2136e,#f5a623);color:#fff;display:grid;place-items:center;font-weight:700;font-size:21px;flex:none;box-shadow:0 6px 14px rgba(226,19,110,.3)}
 .logo{width:48px;height:48px;border-radius:15px;background:linear-gradient(135deg,#155eef,#7c3aed);color:#fff;display:grid;place-items:center;flex:none;box-shadow:0 6px 14px rgba(21,94,239,.3)}
 h1{font-size:18px;margin:0;line-height:1.25}h2{font-size:18px;margin:8px 0}h3{margin:6px 0;font-size:16px}
 .sub{font-size:12.5px;color:#68779c}
@@ -318,7 +323,6 @@ label{font-size:13.5px;font-weight:600;color:#33456e}.switch{display:flex;justif
 .side a i{width:34px;height:34px;border-radius:11px;display:grid;place-items:center;font-style:normal;color:#fff;flex:none}
 .side a.act{background:#e8f0ff;color:#0b3fa8;border:1px solid #c7dbff}
 .mono{word-break:break-all;font-size:13px}
-.linkprev{border:1.5px dashed #f5a623;background:#fffbeb;color:#92400e;border-radius:14px;padding:12px 15px;margin:6px 0 12px;font-size:14px;word-break:break-all}
 .upload{border:1.5px dashed #38b6ff;background:#eff6ff;border-radius:16px;padding:20px;text-align:center;margin:6px 0 12px;cursor:pointer}
 .upload b{display:block;font-size:15.5px}.upload span{font-size:12.5px;color:#68779c}
 .seg{display:flex;background:#eef3ff;border:1px solid #d7e2f7;border-radius:15px;padding:5px;margin:6px 0 12px}
@@ -345,6 +349,15 @@ label{font-size:13.5px;font-weight:600;color:#33456e}.switch{display:flex;justif
 form.inline{display:inline}
 """
 
+def avatar_html(u, size=None):
+    """Telegram profile pic thakle pic, na thakle name-er prothom okkhor."""
+    style = f' style="width:{size}px;height:{size}px;font-size:{int(size*0.42)}px"' if size else ""
+    try: photo = u["photo_url"] if u else ""
+    except Exception: photo = ""
+    if photo and str(photo).startswith("https://"):
+        return f'<div class=avatar{style}><img src="{esc(photo)}" alt="" referrerpolicy=no-referrer></div>'
+    return f'<div class=avatar{style}>{esc(((u["name"] if u else "") or "M")[:1].upper())}</div>'
+
 def page(c, title, body, u=None, active="home", admin=False, msg="", err=""):
     name = esc(setting(c, "site_name"))
     ann = setting(c, "announcement")
@@ -355,14 +368,22 @@ def page(c, title, body, u=None, active="home", admin=False, msg="", err=""):
     drawer_links = "".join(
         f'<a class="{"act" if active==k else ""}" href="{h}"><i class={cls}>{icon(i,18)}</i>{t}</a>'
         for h, i, cls, t, k in menu_items)
+    drawer_brand = (f'<div class=sbrand>{avatar_html(u)}<div><h1>{esc(u["name"] or "Member")}</h1>'
+                    f'<div class=welc>{esc(setting(c,"welcome"))}</div>'
+                    f'<div class=sub>{name} · ID: {esc(u["telegram_id"] or u["id"])}</div></div></div>') if u else \
+                   (f'<div class=sbrand><div class=logo>{icon("globe",24)}</div>'
+                    f'<div><h1>{name}</h1><div class=sub>{esc(setting(c,"welcome"))}</div></div></div>')
     drawer = f"""<div class=drawer id=drawer onclick="if(event.target==this)this.classList.remove('open')">
-    <div class=side><div class=sbrand><div class=logo>{icon('globe',24)}</div>
-    <div><h1>{name}</h1><div class=sub>{esc(setting(c,"welcome"))}</div></div></div>{drawer_links}</div></div>"""
+    <div class=side>{drawer_brand}{drawer_links}</div></div>"""
     act_home = "act" if active == "home" else ""
     nav = (f'<a class="{act_home}" href="/">{icon("home",22)}Home</a>'
            f'<a href="#" id="menuBtn">{icon("menu",22)}Menu</a>')
-    top = (f'<div class=avatar>{esc((u["name"] or "M")[:1].upper())}</div><div><h1>{esc(u["name"] or "Member")}</h1>'
-           f'<div class=sub>ID: {esc(u["telegram_id"] or u["id"])}</div></div>'
+    uname = ""
+    try: uname = ("@" + u["username"]) if u and u["username"] else ""
+    except Exception: uname = ""
+    top = (f'{avatar_html(u)}<div style="min-width:0"><div class=welc>Welcome, {esc(u["name"] or "Member")}</div>'
+           f'<div class=sub>{esc(setting(c,"welcome"))}</div>'
+           f'<div class=sub>{esc(uname + " · " if uname else "")}ID: {esc(u["telegram_id"] or u["id"])}</div></div>'
            f'<div class=balpill>{money(u["balance"])}</div>') if u else \
           (f'<div class=logo>{icon("globe",24)}</div><div><h1>{name}</h1>'
            f'<div class=sub>{esc(setting(c,"welcome"))}</div></div>')
@@ -650,7 +671,6 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
                 create_card = f"""<div class=card><div class=sec><div class="ic i1">{icon("plus",18)}</div><h3>নতুন সাইট তৈরি করুন</h3></div>
             <form method=post action=/create>
             <label>সাইটের নাম</label><input name=name required placeholder="যেমন: My Game Page">
-            <div class=linkprev>{icon("link",16)} {esc((PUBLIC_URL or '').replace('https://',''))}/s/তোমার-লিংক</div>
             <div class=seg><button type=button class=act id=segUp onclick="segMode(1)">HTML ফাইল আপলোড</button>
             <button type=button id=segPaste onclick="segMode(0)">কোড পেস্ট করুন</button></div>
             <div class=upload id=upBox onclick="document.getElementById('f').click()"><b>{icon("upload",18)} index.html ফাইল দিন</b><span id=fname>ট্যাপ করে ফাইল সিলেক্ট করুন</span></div>
@@ -823,8 +843,10 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
             else:
                 plan_line = "Plan নেই — hosting করতে plan কিনো" if not pi["name"] else f"{esc(pi['name'])} plan-এর মেয়াদ শেষ"
             body = f"""<div class=card style="text-align:center">
-            <div class=avatar style="margin:auto;width:70px;height:70px;font-size:30px">{esc((u['name'] or 'M')[:1].upper())}</div>
-            <h2>{esc(u['name'] or 'Member')}</h2><div class=sub>ID: {esc(u['telegram_id'] or u['id'])}</div></div>
+            <div style="display:flex;justify-content:center">{avatar_html(u, 78)}</div>
+            <h2>Welcome, {esc(u['name'] or 'Member')}</h2>
+            <div class=sub>{esc(setting(c,'welcome'))}</div>
+            <div class=sub>{esc(('@' + u['username'] + ' · ') if u['username'] else '')}ID: {esc(u['telegram_id'] or u['id'])}</div></div>
             <div class=hero><div class=lab>আমার ব্যালেন্স</div><div class=amt>{money(u['balance'])}</div>
             <div class=row><a class=wbtn href=/deposit>{icon("plus",17)}ডিপোজিট</a><a class=gbtn href=/sites>{icon("globe",17)}আমার সাইট ({n})</a></div></div>
             <div class=plancard><div class=pname>{icon("crown",18)}আমার Plan</div>
@@ -1128,7 +1150,8 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
             if not tg.get("id"): return self.send_json({"ok": False}, 400)
             ref_code = start_param[4:] if start_param.startswith("ref_") else ""
             r, _new = ensure_tg_user(c, tg["id"],
-                (tg.get("first_name", "") + " " + tg.get("last_name", "")).strip(), ref_code)
+                (tg.get("first_name", "") + " " + tg.get("last_name", "")).strip(), ref_code,
+                photo_url=str(tg.get("photo_url", "") or ""), username=str(tg.get("username", "") or ""))
             if r["banned"]: return self.send_json({"ok": False, "msg": "banned"}, 403)
             tok = secrets.token_hex(32)
             c.execute("INSERT INTO sessions VALUES(?,?,?)",
@@ -1470,8 +1493,14 @@ def bot_loop():
                     ref_code = parts[1][4:]
                 c = db()
                 usr, _new = ensure_tg_user(c, frm.get("id"),
-                    ((frm.get("first_name", "") + " " + frm.get("last_name", "")).strip()), ref_code)
+                    ((frm.get("first_name", "") + " " + frm.get("last_name", "")).strip()), ref_code,
+                    username=str(frm.get("username", "") or ""))
                 missing = force_join_missing(c, usr, fresh=True) if cmd in ("/start", "/app") else []
+                welcome_txt = setting(c, "welcome"); site_nm = setting(c, "site_name")
+                bal_txt = money(usr["balance"]); pi_bot = plan_info(c, usr)
+                plan_txt = ("Admin — সব খোলা" if is_admin(usr) else
+                            (f"{pi_bot['name']} plan · {'Lifetime' if pi_bot['lifetime'] else str(pi_bot['days_left']) + ' দিন বাকি'}"
+                             if pi_bot["active"] else "Plan নেই — Plan কিনে hosting করো"))
                 c.close()
                 if missing and PUBLIC_URL.startswith("https://"):
                     kb = [[{"text": f"Join: {ch['name']}", "url": ch["link"]}] for ch in missing]
@@ -1490,13 +1519,20 @@ def bot_loop():
                            {"text": "নতুন লিংক", "web_app": {"url": PUBLIC_URL + "/create"}}],
                           [{"text": "আমার সাইট", "web_app": {"url": PUBLIC_URL + "/sites"}},
                            {"text": "Plan কিনো", "web_app": {"url": PUBLIC_URL + "/plan"}}],
-                          [{"text": "ডিপোজিট", "web_app": {"url": PUBLIC_URL + "/deposit"}},
-                           {"text": "Refer আয়", "web_app": {"url": PUBLIC_URL + "/refer"}}],
-                          [{"text": "প্রোফাইল", "web_app": {"url": PUBLIC_URL + "/profile"}}]]
+                          [{"text": "Auto Pay", "web_app": {"url": PUBLIC_URL + "/deposit?type=auto"}},
+                           {"text": "Manually Pay", "web_app": {"url": PUBLIC_URL + "/deposit?type=manual"}}],
+                          [{"text": "Refer আয়", "web_app": {"url": PUBLIC_URL + "/refer"}},
+                           {"text": "প্রোফাইল", "web_app": {"url": PUBLIC_URL + "/profile"}}]]
                     if str((m.get("from") or {}).get("id")) == str(ADMIN_TG_ID):
                         kb.append([{"text": "Admin Panel", "web_app": {"url": PUBLIC_URL + "/admin"}}])
-                tg_api("sendMessage", {"chat_id": chat,
-                    "text": "<b>HTML Hosting</b>\nPlan কিনে HTML hosting করো, নিজের লিংক নাও। কোডিং সার্ভারেই থাকবে।\nRegistration লাগবে না — বাটনে চাপ দিলেই auto login।",
+                nm = esc(((frm.get("first_name", "") + " " + frm.get("last_name", "")).strip()) or "Member")
+                if cmd in ("/start", "/app"):
+                    txt = (f"<b>Welcome, {nm}</b>\n<b>{esc(site_nm)}</b>\n{esc(welcome_txt)}\n\n"
+                           f"ব্যালেন্স: <b>{bal_txt}</b>\nPlan: <b>{esc(plan_txt)}</b>\n"
+                           "Registration লাগবে না — বাটনে চাপ দিলেই auto login, তোমার Telegram pic panel-এর উপরে দেখাবে।")
+                else:
+                    txt = f"<b>{esc(site_nm)}</b>\n{esc(label)} — বাটনে চাপ দাও।"
+                tg_api("sendMessage", {"chat_id": chat, "text": txt,
                     "parse_mode": "HTML", "reply_markup": {"inline_keyboard": kb}})
         except Exception:
             time.sleep(3)
