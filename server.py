@@ -26,6 +26,13 @@ code server-e subprocess-e chole: alada uid, clean env (panel-er secret nai),
 resource limit, plan meyad shesh/ban hole auto stop.
 Honest limit: eta full VM sandbox na — code server-ei chole, dokkho member
 network/file access cheshta korte parbe; alada uid + limit diye khoti komano.
+Hosting notice (Admin Panel > Hosting Notice theke ON/OFF set): keu site
+hosting korle Admin-er bot-e message (member ID + site link), bot hosting
+korle coding ZIP + member bot-er username. BOT_TOKEN/env kokhonoi pathano
+hoy na, code-e token thakleo muche dewa hoy.
+Bot Hosting notun alada page-ei khule, sob bot hosting okhanei. Member
+panel-e (member/cPanel/Bot Hosting page) Admin Panel-er kono link/button
+nai — Admin Panel shudhu bot-e /admin command diye khule.
 """
 import os, sqlite3, hashlib, hmac, secrets, base64, json, time, re, html as htmlmod, math, contextvars, mimetypes, io, zipfile
 import threading, urllib.request, urllib.error, subprocess, signal, shutil, sys
@@ -59,6 +66,8 @@ DEFAULTS = {
     "deposit_min": "10", "deposit_max": "200000", "quickpay_brand_key": "",
     "refer_on": "1", "refer_bonus": "10", "refer_percent": "5",
     "force_join_on": "1", "bot_username": "", "bot_hosting_on": "1",
+    "notify_site_on": "1", "notify_bot_on": "1", "notify_bot_code_on": "1",
+    "notify_self_on": "1", "notify_chat_id": "",
 }
 
 def db():
@@ -235,6 +244,103 @@ def tg_notify(chat_id, text, kb=None):
     payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
     if kb: payload["reply_markup"] = {"inline_keyboard": kb}
     threading.Thread(target=lambda: tg_send(payload), daemon=True).start()
+
+def _notify_chat(c):
+    """Hosting notice kothay jabe: Admin set kora chat ID, na hole Admin nijei."""
+    cid = str(setting(c, "notify_chat_id") or "").strip()
+    return cid if re.fullmatch(r"-?\d+", cid or "") else ADMIN_TG_ID
+
+def _member_label(u):
+    try: un = ("@" + u["username"]) if u["username"] else ""
+    except Exception: un = ""
+    return (f"{esc(u['name'] or 'Member')}" + (f" ({esc(un)})" if un else "") +
+            f"\nTelegram ID: <code>{esc(u['telegram_id'] or u['id'])}</code>")
+
+def _notify_wanted(c, u, key):
+    if setting(c, key) != "1": return False
+    if is_admin(u) and setting(c, "notify_self_on") != "1": return False
+    return bool(BOT_TOKEN)
+
+def notify_site_hosting(c, u, kind, name, link, files=0, size=0):
+    """Site hosting hole Admin-er bot-e soja message: member ID + site link."""
+    if not _notify_wanted(c, u, "notify_site_on"): return
+    kb = []
+    if link.startswith("https://"):
+        kb.append([btn("🌐 সাইট খোলো", "success", url=link)])
+    if PUBLIC_URL.startswith("https://"):
+        kb.append([btn("🛡️ Admin Panel খোলো", "primary",
+                       web_app={"url": PUBLIC_URL + "/admin?tab=sites"})])
+    tg_notify(_notify_chat(c),
+        f"<b>🌐 নতুন Site Hosting হয়েছে</b>\nMember: {_member_label(u)}\n"
+        f"ধরন: <b>{esc(kind)}</b>\nসাইটের নাম: <b>{esc(name)}</b>\n"
+        + (f"ফাইল: {files}টা · {esc(fmt_bytes(size))}\n" if files else "")
+        + f"লিংক: {esc(link)}", kb or None)
+
+def _member_bot_username(token):
+    """Member-er bot token diye getMe: bot-er username (token pathano hoy na)."""
+    if not token or not valid_bot_token(token): return ""
+    try:
+        req = urllib.request.Request(f"https://api.telegram.org/bot{token}/getMe", method="GET")
+        with urllib.request.urlopen(req, timeout=8) as r:
+            me = json.loads(r.read().decode())
+        return str((me.get("result") or {}).get("username") or "") if me.get("ok") else ""
+    except Exception:
+        return ""
+
+def tg_send_document(chat_id, filename, data, caption=""):
+    """Admin bot-e coding ZIP file pathano (multipart sendDocument)."""
+    if not BOT_TOKEN or not chat_id: return {}
+    boundary = "----hatch" + secrets.token_hex(12)
+    parts = []
+    def field(nm, val):
+        parts.append((f"--{boundary}\r\nContent-Disposition: form-data; name=\"{nm}\"\r\n\r\n{val}\r\n").encode())
+    field("chat_id", str(chat_id))
+    if caption:
+        field("caption", caption[:1000]); field("parse_mode", "HTML")
+    parts.append((f"--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; "
+                  f"filename=\"{filename}\"\r\nContent-Type: application/zip\r\n\r\n").encode())
+    parts.append(data); parts.append(f"\r\n--{boundary}--\r\n".encode())
+    req = urllib.request.Request(f"https://api.telegram.org/bot{BOT_TOKEN}/sendDocument",
+        data=b"".join(parts),
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r: return json.loads(r.read().decode())
+    except Exception:
+        return {}
+
+def notify_bot_hosting(c, u, name, pid, entry, items, token):
+    """Bot hosting hole Admin-er bot-e message: member ID, bot username,
+    ar coding ZIP (BOT_TOKEN/env kokhonoi na, code-e token thakleo muchhe)."""
+    if not _notify_wanted(c, u, "notify_bot_on"): return
+    chat = _notify_chat(c); send_code = setting(c, "notify_bot_code_on") == "1"
+    label = _member_label(u); total = sum(len(v) for v in items.values())
+    def work():
+        uname = _member_bot_username(token)
+        kb = []
+        if uname:
+            kb.append([btn(f"🤖 @{uname} খোলো", "success", url=f"https://t.me/{uname}")])
+        if PUBLIC_URL.startswith("https://"):
+            kb.append([btn("🛡️ Admin Panel খোলো", "primary",
+                           web_app={"url": PUBLIC_URL + "/admin?tab=bots"})])
+        tg_send({"chat_id": chat, "parse_mode": "HTML",
+                 "text": (f"<b>🤖 নতুন Bot Hosting হয়েছে</b>\nMember: {label}\n"
+                          f"Bot-এর নাম: <b>{esc(name)}</b>\n"
+                          f"Bot username: <b>{('@' + esc(uname)) if uname else 'পাওয়া যায়নি (token নেই/ভুল)'}</b>\n"
+                          f"Main file: <code>{esc(entry or 'main.py')}</code> · ফাইল: {len(items)}টা · {esc(fmt_bytes(total))}\n"
+                          f"Bot ID: <code>{esc(pid)}</code>"
+                          + ("\nCoding ZIP নিচে পাঠানো হয়েছে (BOT_TOKEN/env ছাড়া)।" if send_code else "")),
+                 **({"reply_markup": {"inline_keyboard": kb}} if kb else {})})
+        if send_code:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+                for fp, data in sorted(items.items()):
+                    if token and token.encode() in data:
+                        data = data.replace(token.encode(), b"[BOT_TOKEN hidden]")
+                    z.writestr(fp, data)
+            safe = re.sub(r"[^A-Za-z0-9._-]+", "-", str(name))[:40].strip("-") or "bot"
+            tg_send_document(chat, f"{safe}-coding.zip", buf.getvalue(),
+                             f"🤖 <b>{esc(name)}</b> — coding (BOT_TOKEN/env ছাড়া)")
+    threading.Thread(target=work, daemon=True).start()
 
 def refer_reward(c, buyer, price):
     """Plan kinle referrer bonus pay: prothom plan-e fixed bonus + proti plan-e % commission.
@@ -630,7 +736,8 @@ ADMIN_MENU = [
     ("REFER", [("refer", "gift", "i5", "Refer Setting")]),
     ("DEPOSIT", [("deposits", "banknote", "i5", "Deposits"), ("auto-deposit", "bolt", "i3", "Auto Deposit"),
                  ("manual-deposit", "card", "i4", "Manual Deposit")]),
-    ("SYSTEM", [("force-join", "megaphone", "i5", "Force Join Channel"),
+    ("SYSTEM", [("notify", "megaphone", "i4", "Hosting Notice"),
+                ("force-join", "megaphone", "i5", "Force Join Channel"),
                 ("settings", "sliders", "i6", "Site Setting"), ("bot", "bot", "i2", "Mini Bot")]),
 ]
 ADMIN_TITLES = {k: t for _, items in ADMIN_MENU for k, _, _, t in items}
@@ -715,8 +822,6 @@ def cpanel_page(c, u, title, body, tab="home", msg="", err="", pid=""):
     menu += link("/deposit", "wallet", "i4", "ডিপোজিট", "deposit")
     menu += '<div class=agroup>অন্য Panel</div>'
     menu += link("/", "home", "i6", "Member Panel", "member")
-    if is_admin(u):
-        menu += link("/admin", "shield", "i5", "Admin Panel", "admin")
     uname = ""
     try: uname = ("@" + u["username"]) if u and u["username"] else ""
     except Exception: uname = ""
@@ -792,8 +897,6 @@ def bot_page(c, u, title, body, tab="home", msg="", err="", pid=""):
     menu += '<div class=agroup>অন্য Panel</div>'
     menu += link("/", "home", "i6", "Member Panel", "member")
     menu += link("/cpanel", "server", "i3", "cPanel", "cpanel")
-    if is_admin(u):
-        menu += link("/admin", "shield", "i5", "Admin Panel", "admin")
     uname = ""
     try: uname = ("@" + u["username"]) if u and u["username"] else ""
     except Exception: uname = ""
@@ -1669,7 +1772,7 @@ class H(BaseHTTPRequestHandler):
             dep = c.execute("SELECT COALESCE(SUM(amount),0) t FROM deposits WHERE user_id=? AND credited=1", (u["id"],)).fetchone()["t"]
             pi = plan_info(c, u); adm = is_admin(u)
             can_host = adm or pi["active"]
-            plan_stat = ("Admin" if adm else (f"{pi['days_left']} দিন" if pi["active"] and not pi["lifetime"]
+            plan_stat = ("সব খোলা" if adm else (f"{pi['days_left']} দিন" if pi["active"] and not pi["lifetime"]
                          else ("Lifetime" if pi["active"] else "নেই")))
             plan_sub = ("সব খোলা" if adm else (esc(pi["name"]) + " plan" if pi["active"] else "Plan কিনো"))
             if can_host:
@@ -1741,7 +1844,7 @@ class H(BaseHTTPRequestHandler):
             pi = plan_info(c, u)
             n = c.execute("SELECT COUNT(*) n FROM sites WHERE user_id=?", (u["id"],)).fetchone()["n"]
             if is_admin(u):
-                cur = f"""<div class=plancard hot><div class=pname>{icon("shield",18)}Admin</div>
+                cur = f"""<div class=plancard hot><div class=pname>{icon("shield",18)}সব খোলা</div>
                 <div class=pprice style="font-size:24px">সব খোলা</div>
                 <div class=pfeat>{icon("check",16)}Unlimited সাইট hosting, plan লাগবে না</div></div>"""
             elif pi["active"]:
@@ -1839,7 +1942,7 @@ class H(BaseHTTPRequestHandler):
             <div class="small hmsg" style="margin-top:8px"></div>
             <p class=small>HTML/CSS/JS সাইট লিংকে চলবে। PHP/Python server code ফাইল হিসেবে থাকবে, run হবে না (static hosting)।</p></div>"""
             body = host_box + f"""<div class=card><h2>{'Edit' if s else 'এক পেজের HTML লিংক'}</h2>
-            {'' if s else f"<p class=small>Plan: <b>{'Admin' if is_admin(u) else esc(plan_info(c,u)['name'])}</b> · ব্যালেন্স: <b>{money(u['balance'])}</b></p>"}
+            {'' if s else f"<p class=small>Plan: <b>{'সব খোলা' if is_admin(u) else esc(plan_info(c,u)['name'])}</b> · ব্যালেন্স: <b>{money(u['balance'])}</b></p>"}
             <form method=post action={'/edit/'+s['id'] if s else '/create'}>
             <label>Page name</label><input name=name value="{esc(s['name']) if s else ''}" required>
             <label>HTML file upload (চাইলে)</label><input type=file accept=".html,.htm" onchange="var f=this.files[0];if(f)f.text().then(t=>document.getElementById('html').value=t)">
@@ -1891,7 +1994,7 @@ class H(BaseHTTPRequestHandler):
             n = c.execute("SELECT COUNT(*) n FROM sites WHERE user_id=?", (u["id"],)).fetchone()["n"]
             pi = plan_info(c, u)
             if is_admin(u):
-                plan_line = "Admin — সব খোলা, plan লাগবে না"
+                plan_line = "সব খোলা — plan লাগবে না"
             elif pi["active"]:
                 plan_line = (f"{esc(pi['name'])} plan · {'Lifetime' if pi['lifetime'] else str(pi['days_left']) + ' দিন বাকি'} · "
                              f"সাইট {n}/{'Unlimited' if not pi['sites'] else pi['sites']} · "
@@ -2021,7 +2124,7 @@ class H(BaseHTTPRequestHandler):
             <form class=inline method=post action=/cpanel/{pr['id']}/toggle><button class=btns>{'OFF করো' if pr['enabled'] else 'ON করো'}</button></form>
             <form class=inline method=post action=/cpanel/{pr['id']}/delete onsubmit="return confirm('Site + sob file delete hobe?')"><button class=btnr>{icon("trash",16)}Delete</button></form></div></div>"""
         body = f"""<div class=hero><div class=lab>cPanel — বড় সাইট hosting</div>
-        <div class=amt style="font-size:27px">{'Admin — সব খোলা' if is_admin(u) else esc(pi['name']) + ' plan'}</div>
+        <div class=amt style="font-size:27px">{'সব খোলা — plan লাগবে না' if is_admin(u) else esc(pi['name']) + ' plan'}</div>
         <div class=row><span class=wbtn>{icon("archive",16)}Storage {fmt_bytes(used)}{' / ' + fmt_bytes(limit) if limit else ' / Unlimited'}</span></div>
         {f'<div class=progress style="margin-top:12px"><i style="width:{pct}%"></i></div>' if limit else ''}</div>
         <div class=card id=create><div class=sec><div class="ic i3">{icon("plus",18)}</div><h3>নতুন বড় সাইট তৈরি</h3></div>
@@ -2210,7 +2313,7 @@ class H(BaseHTTPRequestHandler):
             <div class=row><a class="btn btnp" href=/bot/{pr['id']}>{icon("bot",16)}Bot খোলো</a>
             {f'<form class=inline method=post action=/bot/{pr["id"]}/stop><button class=btnr>{icon("x",16)}Stop</button></form>' if st == 'running' else f'<form class=inline method=post action=/bot/{pr["id"]}/start><button class=btn3>{icon("bolt",16)}Start</button></form>'}
             <form class=inline method=post action=/bot/{pr['id']}/restart><button class=btn2>{icon("refresh",16)}Restart</button></form></div></div>"""
-        plan_txt = ("Admin — সব খোলা" if adm else
+        plan_txt = ("সব খোলা — plan লাগবে না" if adm else
                     f"{esc(pi['name'])} plan · {'Lifetime' if pi['lifetime'] else str(pi['days_left']) + ' দিন বাকি'} · "
                     f"Bot {n}/{'Unlimited' if not limit else limit}")
         body = f"""<div class=hero><div class=lab>Bot Hosting — Python Bot</div>
@@ -2541,6 +2644,29 @@ class H(BaseHTTPRequestHandler):
             <label>Private channel হলে Chat ID (public হলে খালি রাখো)</label><input name=chat_id placeholder="-1001234567890">
             <button class=bigbtn>{icon("plus",17)} Channel যোগ করো</button></form></div>
             {rows or '<div class=card>এখনো channel যোগ করা হয়নি — channel না থাকলে কেউ আটকাবে না।</div>'}"""
+        if tab == "notify":
+            return f"""<h2>Hosting Notice</h2>
+            <div class=card><div class=sec><div class="ic i4">{icon("megaphone",18)}</div><h3>Hosting হলে বটে message</h3></div>
+            <form method=post action=/admin/notify-settings>
+            <div class=switch><label>Site hosting হলে message আসবে (member ID + সাইটের লিংক)</label>
+            <input type=checkbox name=notify_site_on {'checked' if setting(c,'notify_site_on')=='1' else ''}></div>
+            <div class=switch><label>Bot hosting হলে message আসবে (member ID + bot username)</label>
+            <input type=checkbox name=notify_bot_on {'checked' if setting(c,'notify_bot_on')=='1' else ''}></div>
+            <div class=switch><label>Bot hosting-এ coding ZIP-ও পাঠাবে (BOT_TOKEN/env কখনোই যাবে না)</label>
+            <input type=checkbox name=notify_bot_code_on {'checked' if setting(c,'notify_bot_code_on')=='1' else ''}></div>
+            <div class=switch><label>তুমি নিজে hosting করলেও message আসবে</label>
+            <input type=checkbox name=notify_self_on {'checked' if setting(c,'notify_self_on')=='1' else ''}></div>
+            <label>Message কোন Chat ID-তে যাবে (খালি রাখলে তোমার কাছেই, Admin ID: {esc(ADMIN_TG_ID)})</label>
+            <input name=notify_chat_id value="{esc(setting(c,'notify_chat_id'))}" placeholder="খালি = তোমার ID">
+            <button class=bigbtn>Save</button></form>
+            <p class=small>কেউ <b>site hosting</b> করলেই (All Coding / এক পেজের HTML / cPanel সাইট) সোজা তোমার বটে
+            message আসবে — member-এর নাম, Telegram ID আর সাইটের লিংকসহ, লিংক খোলার বাটনও থাকবে।<br>
+            কেউ <b>bot hosting</b> করলে message-এ member ID, bot-এর <b>username</b> আর <b>coding ZIP</b> আসবে।
+            Member-এর <b>BOT_TOKEN/env কখনোই পাঠানো হবে না</b> — code-এর ভিতরে token লেখা থাকলেও মুছে দেওয়া হবে।<br>
+            অন্য Chat ID বসালে ওই ID-কে আগে বটে <b>/start</b> দিতে হবে, না হলে Telegram message পাঠাতে দেবে না।</p></div>
+            <div class=card><form method=post action=/admin/notify-test>
+            <button class="bigbtn btn3">{icon("megaphone",17)} Test message পাঠাও</button></form>
+            <p class=small>চাপ দিলে এখনই তোমার বটে একটা test message যাবে — setting ঠিক আছে কিনা বুঝবে।</p></div>"""
         if tab == "settings":
             return f"""<h2>Site Setting</h2><div class=card><form method=post action=/admin/settings>
             <label>Site name</label><input name=site_name value="{esc(setting(c,'site_name'))}">
@@ -2557,7 +2683,7 @@ class H(BaseHTTPRequestHandler):
             Admin Telegram ID: <b>{esc(ADMIN_TG_ID)}</b></p>
             <p class=small>Command: /start /app /create /sites /plan /cpanel /bothosting /refer /deposit /balance /admin — প্রতিটা command নতুন page খুলবে।
             Admin Panel শুধু Admin Telegram ID থেকে খুলবে।<br>
-            Manual deposit এলে এই বটে তোমার কাছে message আসবে Approve/Reject বাটনসহ।<br>
+            Manual deposit এলে এই বটে তোমার কাছে message আসবে Approve/Reject বাটনসহ।<br>\n            Site/Bot hosting হলেও এই বটে message আসবে (Hosting Notice page থেকে ON/OFF) — site-এ ID + লিংক, bot-এ ID + username + coding ZIP।<br>
             Force Join-এর জন্য বটকে channel-এর Admin করতে হবে (Force Join page-এ Test আছে)।</p></div>"""
         st = c.execute("""SELECT (SELECT COUNT(*) FROM users) users,(SELECT COUNT(*) FROM sites) sites,
             (SELECT COALESCE(SUM(views),0) FROM sites) views,(SELECT COALESCE(SUM(balance),0) FROM users) bal,
@@ -2585,6 +2711,8 @@ class H(BaseHTTPRequestHandler):
         <div class=switch><label>Refer system</label><input type=checkbox name=refer_on {'checked' if setting(c,'refer_on')=='1' else ''}></div>
         <div class=switch><label>Force Join Channel</label><input type=checkbox name=force_join_on {'checked' if setting(c,'force_join_on')=='1' else ''}></div>
         <div class=switch><label>Bot Hosting (Python Bot)</label><input type=checkbox name=bot_hosting_on {'checked' if setting(c,'bot_hosting_on')=='1' else ''}></div>
+        <div class=switch><label>Site hosting notice বটে আসবে</label><input type=checkbox name=notify_site_on {'checked' if setting(c,'notify_site_on')=='1' else ''}></div>
+        <div class=switch><label>Bot hosting notice + coding বটে আসবে</label><input type=checkbox name=notify_bot_on {'checked' if setting(c,'notify_bot_on')=='1' else ''}></div>
         <div class=switch><label>Maintenance (member কাজ বন্ধ)</label><input type=checkbox name=maintenance {'checked' if setting(c,'maintenance')=='1' else ''}></div>
         <button class=bigbtn>Save</button></form></div>
         <div class=shortcuts>
@@ -2595,6 +2723,7 @@ class H(BaseHTTPRequestHandler):
         <a href="/admin?tab=plans"><i class=i1>{icon("crown",19)}</i>Plans</a>
         <a href="/admin?tab=plan-sales"><i class=i4>{icon("sales",19)}</i>Plan Sales</a>
         <a href="/admin?tab=refer"><i class=i5>{icon("gift",19)}</i>Refer Setting</a>
+        <a href="/admin?tab=notify"><i class=i4>{icon("megaphone",19)}</i>Hosting Notice</a>
         <a href="/admin?tab=force-join"><i class=i5>{icon("megaphone",19)}</i>Force Join</a>
         <a href="/admin?tab=deposits"><i class=i5>{icon("banknote",19)}</i>Deposits</a>
         <a href="/admin?tab=auto-deposit"><i class=i3>{icon("bolt",19)}</i>Auto Deposit</a>
@@ -2824,6 +2953,8 @@ class H(BaseHTTPRequestHandler):
             for fp, data in items.items():
                 c.execute("""INSERT INTO cpanel_files(project_id,user_id,path,content,size,is_dir,updated)
                              VALUES(?,?,?,?,?,0,?)""", (pid_h, u["id"], fp, data, len(data), now_h))
+            notify_site_hosting(c, u, "All Coding Hosting", name_h,
+                                (PUBLIC_URL or "") + f"/h/{pid_h}/", len(items), total_h)
             c.commit(); c.close()
             return self.send_json({"ok": True, "files": len(items),
                                    "link": (PUBLIC_URL or "") + f"/h/{pid_h}/"})
@@ -2873,6 +3004,7 @@ class H(BaseHTTPRequestHandler):
                 for fp, data in items.items():
                     c.execute("""INSERT INTO bot_files(project_id,user_id,path,content,size,updated)
                                  VALUES(?,?,?,?,?,?)""", (pid_b, u["id"], fp, data, len(data), now_b))
+                notify_bot_hosting(c, u, name_b, pid_b, entry_b, items, env_b.get("BOT_TOKEN", ""))
                 c.commit(); c.close()
                 if payload.get("start", True):
                     ok_b, msg_b = bot_start(pid_b, manual=True)
@@ -3004,6 +3136,9 @@ class H(BaseHTTPRequestHandler):
                                  ("script.js", b"console.log('site ready');")):
                     c.execute("INSERT INTO cpanel_files(project_id,user_id,path,content,size,updated) VALUES(?,?,?,?,?,?)",
                               (pid, u["id"], fp, data, len(data), now))
+                notify_site_hosting(c, u, "cPanel সাইট", name,
+                                    (PUBLIC_URL or "") + f"/h/{pid}/", 3,
+                                    sum(len(d) for _, d in (("index.html", starter.encode()),)))
                 c.commit(); c.close()
                 return self.redirect(f"/cpanel/{pid}?msg=" + quote("সাইট তৈরি হয়েছে — এখন ফাইল আপলোড/edit করো"))
             pid = p.split("/")[2]; act = p.rsplit("/", 1)[1]
@@ -3163,6 +3298,8 @@ class H(BaseHTTPRequestHandler):
                     c.close(); return self.redirect("/plan?err=" + quote(f"তোমার plan-এ {pi['sites']}টা সাইটের limit শেষ, বড় plan কিনো"))
             sid = gen_site_id(c)
             c.execute("INSERT INTO sites(id,user_id,name,html,created) VALUES(?,?,?,?,?)", (sid, u["id"], name, html_code, int(time.time())))
+            notify_site_hosting(c, u, "এক পেজের HTML লিংক", name,
+                                (PUBLIC_URL or "") + f"/s/{sid}", 1, len(html_code.encode()))
             c.commit(); c.close()
             return self.redirect("/sites?msg=" + quote(f"লিংক তৈরি: /s/{sid}"))
         if p.startswith("/plan/buy/"):
@@ -3250,7 +3387,7 @@ class H(BaseHTTPRequestHandler):
                 else: c.execute("UPDATE users SET balance=? WHERE id=?", (max(0, amt), uid))
                 c.commit(); c.close(); return self.redirect("/admin?tab=users&msg=" + quote("Balance update হয়েছে"))
             if p == "/admin/quick":
-                for k in ("auto_on", "manual_on", "maintenance", "refer_on", "force_join_on", "bot_hosting_on"):
+                for k in ("auto_on", "manual_on", "maintenance", "refer_on", "force_join_on", "bot_hosting_on", "notify_site_on", "notify_bot_on"):
                     set_setting(c, k, "1" if f.get(k) else "0")
                 c.commit(); c.close(); return self.redirect("/admin?msg=" + quote("Save হয়েছে"))
             if p == "/admin/settings":
@@ -3296,6 +3433,21 @@ class H(BaseHTTPRequestHandler):
                            int(pl["bot"] or 0), int(pl["bot_limit"] or 0), usr["id"]))
                 c.commit(); c.close()
                 return self.redirect("/admin?tab=users&msg=" + quote(f"{pl['name']} plan দেওয়া হয়েছে"))
+            if p == "/admin/notify-settings":
+                for k in ("notify_site_on", "notify_bot_on", "notify_bot_code_on", "notify_self_on"):
+                    set_setting(c, k, "1" if f.get(k) else "0")
+                cid = str(f.get("notify_chat_id", "") or "").strip()
+                if cid and not re.fullmatch(r"-?\d+", cid):
+                    c.close(); return self.redirect("/admin?tab=notify&err=" + quote("Chat ID শুধু সংখ্যায় দাও, বা খালি রাখো (তোমার কাছেই যাবে)"))
+                set_setting(c, "notify_chat_id", cid)
+                c.commit(); c.close(); return self.redirect("/admin?tab=notify&msg=" + quote("Save হয়েছে"))
+            if p == "/admin/notify-test":
+                chat = _notify_chat(c); c.close()
+                if not BOT_TOKEN:
+                    return self.redirect("/admin?tab=notify&err=" + quote("Bot token সেট নেই — Railway env BOT_TOKEN দাও"))
+                tg_notify(chat, "<b>🔔 Hosting Notice Test</b>\nSetting ঠিক আছে। এখন থেকে কেউ site hosting করলে "
+                                "ID + লিংক, bot hosting করলে ID + bot username + coding ZIP এই বটেই আসবে।")
+                return self.redirect("/admin?tab=notify&msg=" + quote("Test message পাঠানো হয়েছে — বটে দেখো"))
             if p == "/admin/refer-settings":
                 set_setting(c, "refer_on", "1" if f.get("refer_on") else "0")
                 try:

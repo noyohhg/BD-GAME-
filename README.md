@@ -103,3 +103,16 @@ plain emoji button diye auto fallback, message atke thakbe na.
   memory/file/process limit। সৎ কথা: এটা full VM sandbox না, code server-এই
   চলে — দক্ষ member network/file access চেষ্টা করতে পারবে, limit দিয়ে ক্ষতি
   কমানো হয়েছে। Bot বেশি হলে Railway RAM/CPU খরচ বাড়বে।
+
+**Hosting Notice (Admin Panel → Hosting Notice):**
+- কেউ site hosting করলেই (All Coding / এক পেজের HTML / cPanel সাইট) সোজা
+  Admin-এর বটে message: member নাম/username, Telegram ID, সাইটের লিংক +
+  লিংক খোলার বাটন।
+- কেউ bot hosting করলে message-এ member ID, bot username আর coding ZIP।
+  BOT_TOKEN/env কখনোই পাঠানো হয় না; code-এ token লেখা থাকলেও মুছে দেওয়া হয়।
+- Admin Panel থেকে ON/OFF: site notice, bot notice, coding ZIP, নিজে hosting
+  করলেও notice, আর message কোন Chat ID-তে যাবে (খালি = Admin নিজে)।
+  Test message বাটনও আছে।
+- Bot Hosting সবসময় mini app-এর মধ্যে আলাদা নতুন page-এ খুলবে, সব bot
+  hosting ওইখানেই। Member panel-এ (member/cPanel/Bot Hosting page) Admin
+  Panel-এর কোনো link/button নেই — Admin Panel শুধু বটে `/admin` দিয়ে খুলবে।
