@@ -19,9 +19,20 @@ member-er coding thake na, loader server theke ekbar-baboharer token diye
 encoded chunk ene page banay.
 Honest limit: browser-e page cholte HTML browser-e jetei hobe, tai dokkho
 keu DevTools/Network diye ber korte parbe; view-source / shohoj copy bondho.
+Bot Hosting: alada page-e Python bot ZIP/file upload, BOT_TOKEN/env panel-e
+(chat-e na, masked + encrypted), start/stop/restart/log. Plan-e Bot Hosting
+ON thaklei khulbe, Admin plan-e set kore (bot limit shoho). Member-er Python
+code server-e subprocess-e chole: alada uid, clean env (panel-er secret nai),
+resource limit, plan meyad shesh/ban hole auto stop.
+Honest limit: eta full VM sandbox na — code server-ei chole, dokkho member
+network/file access cheshta korte parbe; alada uid + limit diye khoti komano.
 """
 import os, sqlite3, hashlib, hmac, secrets, base64, json, time, re, html as htmlmod, math, contextvars, mimetypes, io, zipfile
-import threading, urllib.request, urllib.error
+import threading, urllib.request, urllib.error, subprocess, signal, shutil, sys
+try:
+    import resource
+except Exception:
+    resource = None
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote, unquote
 
@@ -47,7 +58,7 @@ DEFAULTS = {
     "bkash_number": "", "nagad_number": "", "rocket_number": "",
     "deposit_min": "10", "deposit_max": "200000", "quickpay_brand_key": "",
     "refer_on": "1", "refer_bonus": "10", "refer_percent": "5",
-    "force_join_on": "1", "bot_username": "",
+    "force_join_on": "1", "bot_username": "", "bot_hosting_on": "1",
 }
 
 def db():
@@ -65,7 +76,8 @@ def db():
                      ("ref_code", "TEXT"), ("referred_by", "INT"),
                      ("refer_earned", "REAL DEFAULT 0"),
                      ("photo_url", "TEXT DEFAULT ''"), ("username", "TEXT DEFAULT ''"),
-                     ("plan_cpanel", "INT DEFAULT 0"), ("plan_storage_mb", "INT DEFAULT 0")]:
+                     ("plan_cpanel", "INT DEFAULT 0"), ("plan_storage_mb", "INT DEFAULT 0"),
+                     ("plan_bot", "INT DEFAULT 0"), ("plan_bot_limit", "INT DEFAULT 0")]:
         if col not in cols: c.execute(f"ALTER TABLE users ADD COLUMN {col} {typ}")
     c.execute("""CREATE TABLE IF NOT EXISTS channels(id INTEGER PRIMARY KEY,name TEXT,link TEXT,
         chat_id TEXT,enabled INT DEFAULT 1,created INT)""")
@@ -88,8 +100,15 @@ def db():
         # Ager default plan: Pro/Premium-e cPanel chalu, Starter-e lock.
         c.execute("UPDATE plans SET cpanel=1,storage_mb=50 WHERE lower(name)='pro'")
         c.execute("UPDATE plans SET cpanel=1,storage_mb=500 WHERE lower(name)='premium'")
+    if "bot" not in pcols:
+        c.execute("ALTER TABLE plans ADD COLUMN bot INT DEFAULT 0")
+        c.execute("ALTER TABLE plans ADD COLUMN bot_limit INT DEFAULT 0")
+        # Ager default plan: Pro-te 1 bot, Premium-e 3 bot, Starter-e lock.
+        c.execute("UPDATE plans SET bot=1,bot_limit=1 WHERE lower(name)='pro'")
+        c.execute("UPDATE plans SET bot=1,bot_limit=3 WHERE lower(name)='premium'")
     scols = [r[1] for r in c.execute("PRAGMA table_info(plan_sales)")]
-    for col in ("cpanel INT DEFAULT 0", "storage_mb INT DEFAULT 0"):
+    for col in ("cpanel INT DEFAULT 0", "storage_mb INT DEFAULT 0",
+                "bot INT DEFAULT 0", "bot_limit INT DEFAULT 0"):
         if col.split()[0] not in scols: c.execute(f"ALTER TABLE plan_sales ADD COLUMN {col}")
     c.execute("""CREATE TABLE IF NOT EXISTS cpanel_projects(id TEXT PRIMARY KEY,user_id INT,name TEXT,
         views INT DEFAULT 0,created INT,enabled INT DEFAULT 1)""")
@@ -106,15 +125,29 @@ def db():
                      plan_storage_mb=COALESCE((SELECT storage_mb FROM plans WHERE plans.id=users.plan_id),0)
                      WHERE plan_id IS NOT NULL""")
         c.execute("INSERT OR REPLACE INTO settings VALUES('cpanel_backfill_v1','1')"); c.commit()
+    c.execute("""CREATE TABLE IF NOT EXISTS bot_projects(id TEXT PRIMARY KEY,user_id INT,name TEXT,
+        entry TEXT DEFAULT '',env TEXT DEFAULT '',status TEXT DEFAULT 'stopped',
+        desired INT DEFAULT 0,pid INT DEFAULT 0,restarts INT DEFAULT 0,
+        last_error TEXT DEFAULT '',created INT,updated INT)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS bot_files(id INTEGER PRIMARY KEY,project_id TEXT,user_id INT,
+        path TEXT,content BLOB,size INT DEFAULT 0,updated INT,UNIQUE(project_id,path))""")
+    if not c.execute("SELECT v FROM settings WHERE k='bot_backfill_v1'").fetchone():
+        c.execute("""UPDATE users SET plan_bot=COALESCE((SELECT bot FROM plans WHERE plans.id=users.plan_id),0),
+                     plan_bot_limit=COALESCE((SELECT bot_limit FROM plans WHERE plans.id=users.plan_id),0)
+                     WHERE plan_id IS NOT NULL""")
+        c.execute("INSERT OR REPLACE INTO settings VALUES('bot_backfill_v1','1')"); c.commit()
     if not c.execute("SELECT id FROM plans LIMIT 1").fetchone() and \
        not c.execute("SELECT v FROM settings WHERE k='plans_seeded'").fetchone():
         now = int(time.time())
-        for nm, pr, dy, sl, cp, st in [("Starter", 50, 30, 5, 0, 0), ("Pro", 100, 30, 20, 1, 50),
-                                       ("Premium", 250, 90, 0, 1, 500)]:
-            c.execute("INSERT INTO plans(name,price,days,site_limit,cpanel,storage_mb,created) VALUES(?,?,?,?,?,?,?)",
-                      (nm, pr, dy, sl, cp, st, now))
+        for nm, pr, dy, sl, cp, st, bt, bl in [("Starter", 50, 30, 5, 0, 0, 0, 0),
+                                               ("Pro", 100, 30, 20, 1, 50, 1, 1),
+                                               ("Premium", 250, 90, 0, 1, 500, 1, 3)]:
+            c.execute("INSERT INTO plans(name,price,days,site_limit,cpanel,storage_mb,bot,bot_limit,created) VALUES(?,?,?,?,?,?,?,?,?)",
+                      (nm, pr, dy, sl, cp, st, bt, bl, now))
         c.execute("INSERT OR REPLACE INTO settings VALUES('plans_seeded','1')")
         c.commit()
+    try: os.chmod(DB, 0o600)  # member bot code jeno database porte na pare
+    except Exception: pass
     return c
 
 def hashpw(p): return hashlib.sha256(("salt:" + p).encode()).hexdigest()
@@ -318,6 +351,7 @@ ICONS = {
  "download": '<path d="M12 4v12M6.5 11.5 12 17l5.5-5.5"/><path d="M4 21h16"/>',
  "archive": '<rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v11h14V9M10 13h4"/>',
  "back": '<path d="M15 5l-7 7 7 7"/>',
+ "refresh": '<path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5"/>',
 }
 def icon(name, size=20):
     return (f'<svg viewBox="0 0 24 24" width="{size}" height="{size}" fill="none" stroke="currentColor" '
@@ -328,16 +362,19 @@ def plan_info(c, u):
     """Member-er current plan. active hole hosting cholbe."""
     if not u or not u["plan_id"]:
         return {"active": False, "name": "", "until": 0, "sites": 0, "days_left": 0, "lifetime": False,
-                "cpanel": False, "storage_mb": 0}
+                "cpanel": False, "storage_mb": 0, "bot": False, "bot_limit": 0}
     until = u["plan_until"] or 0
     lifetime = until == 0
     active = lifetime or until > int(time.time())
     days_left = 0 if lifetime else max(0, (until - int(time.time()) + 86399) // 86400)
     try: cp = bool(u["plan_cpanel"]); st = int(u["plan_storage_mb"] or 0)
     except Exception: cp, st = False, 0
+    try: bt = bool(u["plan_bot"]); bl = int(u["plan_bot_limit"] or 0)
+    except Exception: bt, bl = False, 0
     return {"active": active, "name": u["plan_name"] or "Plan", "until": until,
             "sites": u["plan_sites"] or 0, "days_left": days_left, "lifetime": lifetime,
-            "cpanel": cp and active, "storage_mb": st}
+            "cpanel": cp and active, "storage_mb": st,
+            "bot": bt and active, "bot_limit": bl}
 
 def fmt_date(ts):
     return time.strftime("%d %b %Y", time.localtime(ts)) if ts else "Lifetime"
@@ -455,6 +492,7 @@ def page(c, title, body, u=None, active="home", admin=False, msg="", err=""):
     menu_items = [("/", "home", "i6", "হোম", "home"), ("/sites", "globe", "i2", "আমার সাইট", "sites"),
                   ("/create", "globe", "i1", "All Coding Hosting", "create"),
                   ("/cpanel", "server", "i3", "cPanel — বড় সাইট", "cpanel"),
+                  ("/bot", "bot", "i5", "Bot Hosting — Python Bot", "bot"),
                   ("/plan", "crown", "i1", "Plan", "plan"),
                   ("/refer", "gift", "i5", "Refer / আয় করো", "refer"),
                   ("/deposit", "wallet", "i4", "ডিপোজিট", "deposit"), ("/profile", "user", "i6", "প্রোফাইল", "profile")]
@@ -586,7 +624,8 @@ form.inline{display:inline}
 
 ADMIN_MENU = [
     ("MAIN", [("dash", "chart", "i6", "Dashboard"), ("users", "users", "i1", "Users"),
-              ("sites", "globe", "i2", "সব Sites"), ("cpanel", "server", "i3", "cPanel Sites")]),
+              ("sites", "globe", "i2", "সব Sites"), ("cpanel", "server", "i3", "cPanel Sites"),
+              ("bots", "bot", "i5", "Bot Hosting")]),
     ("PLAN", [("plans", "crown", "i1", "Plans"), ("plan-sales", "sales", "i4", "Plan Sales")]),
     ("REFER", [("refer", "gift", "i5", "Refer Setting")]),
     ("DEPOSIT", [("deposits", "banknote", "i5", "Deposits"), ("auto-deposit", "bolt", "i3", "Auto Deposit"),
@@ -700,6 +739,131 @@ document.addEventListener('keydown',function(e){{if(e.key=='F12'||(e.ctrlKey&&['
 document.querySelectorAll('form[method=post],form[method=POST]').forEach(function(f){{
 var i=document.createElement('input');i.type='hidden';i.name='_csrf';i.value=m.content;f.appendChild(i);}});}})();
 function copyTxt(t){{navigator.clipboard&&navigator.clipboard.writeText(t);alert('Copy hoyeche: '+t);}}
+</script></body></html>"""
+
+
+BOT_CSS = CPANEL_CSS + """
+.hero{background:linear-gradient(120deg,#c2185b,#7c3aed 60%,#155eef);box-shadow:0 10px 26px rgba(194,24,91,.3)}
+.hero .lab{color:#ffd6e8}
+.plancard .pname{color:#c2185b}
+pre.log{background:#0b1020;color:#d7e2f7;border-radius:16px;padding:14px;font-size:12px;line-height:1.55;
+white-space:pre-wrap;word-break:break-all;max-height:420px;overflow:auto;margin:8px 0}
+.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px;vertical-align:-1px}
+.dot.run{background:#00c853;box-shadow:0 0 0 4px #dcfce7}.dot.stop{background:#94a6c9;box-shadow:0 0 0 4px #e6edfb}
+.dot.err{background:#ef4444;box-shadow:0 0 0 4px #ffe4e6}
+.upload{border:1.5px dashed #f43f8e;background:#fff1f7;border-radius:16px;padding:20px;text-align:center;margin:6px 0 12px;cursor:pointer}
+.upload b{display:block;font-size:15.5px}.upload span{font-size:12.5px;color:#68779c}
+textarea.code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px}
+"""
+
+def bot_page(c, u, title, body, tab="home", msg="", err="", pid=""):
+    """Bot Hosting সম্পূর্ণ আলাদা page: mini app-এর মধ্যে নতুন page, সাদা design,
+    side menu, member bottom nav / Admin menu নেই।"""
+    name = esc(setting(c, "site_name"))
+    try: photo = u["photo_url"] if u else ""
+    except Exception: photo = ""
+    if photo and str(photo).startswith("https://"):
+        av = f'<div class=cavatar style="background:linear-gradient(135deg,#f43f8e,#c2185b)"><img src="{esc(photo)}" alt="" referrerpolicy=no-referrer></div>'
+    else:
+        av = f'<div class=cavatar style="background:linear-gradient(135deg,#f43f8e,#c2185b)">{esc(((u["name"] if u else "") or "B")[:1].upper())}</div>'
+    def link(href, ic, cls, text, key):
+        return f'<a class="{"act" if tab==key else ""}" href="{href}"><i class={cls}>{icon(ic,17)}</i>{text}</a>'
+    menu = '<div class=agroup>BOT HOSTING</div>'
+    menu += link("/bot", "bot", "i5", "Dashboard", "home")
+    menu += link("/bot#bots", "layers", "i6", "আমার Bot", "bots")
+    menu += link("/bot#create", "plus", "i3", "নতুন Bot তৈরি", "create")
+    try:
+        projects = c.execute("SELECT id,name,status FROM bot_projects WHERE user_id=? ORDER BY created DESC LIMIT 20",
+                             (u["id"],)).fetchall() if u else []
+    except Exception:
+        projects = []
+    if projects:
+        menu += '<div class=agroup>আমার BOT</div>'
+        for pr in projects:
+            act = "act" if pid and pid == pr["id"] else ""
+            st = bot_live_status(pr)
+            menu += (f'<a class="{act}" href="/bot/{pr["id"]}"><i class=i5>{icon("bot",17)}</i>'
+                     f'<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1">{esc(pr["name"])}</span>'
+                     f'<span class="badge {"on" if st=="running" else ("off" if st=="error" else "pend")}">'
+                     f'{"ON" if st=="running" else ("Error" if st=="error" else "OFF")}</span></a>')
+    menu += '<div class=agroup>PLAN</div>'
+    menu += link("/plan", "crown", "i1", "Plan", "plan")
+    menu += link("/deposit", "wallet", "i4", "ডিপোজিট", "deposit")
+    menu += '<div class=agroup>অন্য Panel</div>'
+    menu += link("/", "home", "i6", "Member Panel", "member")
+    menu += link("/cpanel", "server", "i3", "cPanel", "cpanel")
+    if is_admin(u):
+        menu += link("/admin", "shield", "i5", "Admin Panel", "admin")
+    uname = ""
+    try: uname = ("@" + u["username"]) if u and u["username"] else ""
+    except Exception: uname = ""
+    return f"""<!doctype html><html lang=bn><head><meta charset=utf-8>
+<meta name=viewport content='width=device-width,initial-scale=1'><meta name=csrf content="{csrf_token()}"><title>Bot Hosting — {esc(title)} | {name}</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script><style>{BOT_CSS}</style></head><body>
+<div class=scrim id=scrim onclick="toggleSide(0)"></div>
+<aside class=aside id=aside><div class=abrand>{av}
+<div style="min-width:0"><b>{esc(u["name"] or "Member") if u else name}</b><span style="color:#c2185b">BOT HOSTING</span>
+<div class=small>{esc(uname + " · " if uname else "")}ID: {esc(u["telegram_id"] or u["id"]) if u else ""}</div></div></div>{menu}</aside>
+<div class=amain><div class=atop><button class=menuBtn onclick="toggleSide(1)">{icon("menu",20)}</button>
+<h1>{esc(title)}</h1><span class=abadge style="background:linear-gradient(90deg,#f43f8e,#c2185b)">Bot Hosting</span></div>
+<div class=acontent>{f'<div class=ok>{esc(msg)}</div>' if msg else ''}{f'<div class=err>{esc(err)}</div>' if err else ''}{body}</div></div>
+<script>{TG_LOGIN_JS}
+function toggleSide(o){{document.getElementById('aside').classList.toggle('open',!!o);
+document.getElementById('scrim').classList.toggle('open',!!o);}}
+document.addEventListener('contextmenu',function(e){{e.preventDefault();}});
+document.addEventListener('keydown',function(e){{if(e.key=='F12'||(e.ctrlKey&&['u','U','s','S'].includes(e.key)))e.preventDefault();}});
+(function(){{var m=document.querySelector('meta[name=csrf]');if(!m||!m.content)return;
+document.querySelectorAll('form[method=post],form[method=POST]').forEach(function(f){{
+var i=document.createElement('input');i.type='hidden';i.name='_csrf';i.value=m.content;f.appendChild(i);}});}})();
+function copyTxt(t){{navigator.clipboard&&navigator.clipboard.writeText(t);alert('Copy hoyeche: '+t);}}
+function _b64(buf){{var b=new Uint8Array(buf),s='';for(var i=0;i<b.length;i+=8192)s+=String.fromCharCode.apply(null,b.subarray(i,i+8192));return btoa(s);}}
+async function _botFiles(box){{
+  var files=[].slice.call(box.querySelector('.bfiles').files||[]);
+  if(!files.length)throw new Error('ZIP বা Python ফাইল সিলেক্ট করো।');
+  var total=files.reduce(function(a,f){{return a+f.size;}},0);
+  if(total>11*1024*1024)throw new Error('মোট 11 MB-এর বেশি হবে না।');
+  if(files.length==1&&/[.]zip$/i.test(files[0].name))
+    return {{zip:true,data:_b64(await files[0].arrayBuffer())}};
+  var arr=[];
+  for(var i=0;i<files.length;i++)arr.push({{path:files[i].webkitRelativePath||files[i].name,
+    data:_b64(await files[i].arrayBuffer())}});
+  return {{files:arr}};
+}}
+async function botCreate(btn){{
+  var box=btn.closest('.botbox'),msg=box.querySelector('.bmsg');
+  var name=(box.querySelector('.bname').value||'').trim();
+  if(!name){{msg.style.color='#be123c';msg.textContent='আগে bot-এর নাম দাও।';return;}}
+  btn.disabled=true;msg.style.color='';msg.textContent='Upload হচ্ছে...';
+  try{{
+    var payload=await _botFiles(box);
+    payload.name=name;
+    payload.bot_token=(box.querySelector('.btoken').value||'').trim();
+    payload.env=box.querySelector('.benv').value||'';
+    payload.start=box.querySelector('.bstart').checked;
+    var csrf=(document.querySelector('meta[name=csrf]')||{{}}).content||'';
+    var r=await fetch('/bot/create',{{method:'POST',
+      headers:{{'Content-Type':'application/json','X-CSRF':csrf}},body:JSON.stringify(payload)}});
+    var j=await r.json().catch(function(){{return {{}};}});
+    if(!r.ok||!j.ok)throw new Error(j.msg||'Bot তৈরি হয়নি, আবার চেষ্টা করো।');
+    msg.textContent=j.msg||'Bot তৈরি হয়েছে!';
+    setTimeout(function(){{location.href='/bot/'+j.id;}},700);
+  }}catch(e){{msg.style.color='#be123c';msg.textContent=e.message;btn.disabled=false;}}
+}}
+async function botUpload(btn,pid){{
+  var box=btn.closest('.botbox'),msg=box.querySelector('.bmsg');
+  if(!confirm('নতুন ফাইল দিলে পুরনো সব ফাইল বদলে যাবে। ঠিক আছে?'))return;
+  btn.disabled=true;msg.style.color='';msg.textContent='Upload হচ্ছে...';
+  try{{
+    var payload=await _botFiles(box);
+    var csrf=(document.querySelector('meta[name=csrf]')||{{}}).content||'';
+    var r=await fetch('/bot/'+pid+'/upload',{{method:'POST',
+      headers:{{'Content-Type':'application/json','X-CSRF':csrf}},body:JSON.stringify(payload)}});
+    var j=await r.json().catch(function(){{return {{}};}});
+    if(!r.ok||!j.ok)throw new Error(j.msg||'Upload হয়নি, আবার চেষ্টা করো।');
+    msg.textContent=j.msg||'ফাইল update হয়েছে!';
+    setTimeout(function(){{location.reload();}},700);
+  }}catch(e){{msg.style.color='#be123c';msg.textContent=e.message;btn.disabled=false;}}
+}}
 </script></body></html>"""
 
 
@@ -883,6 +1047,415 @@ document.open();document.write(_h);document.close();
 }).catch(function(){document.body.innerHTML='<p style="padding:20px">Page load hoy ni, abar cheshta koro.</p>'});
 })();</script></body></html>""".replace("__TOK__", tok)
 
+# ---------- Bot Hosting (Python bot subprocess) ----------
+BOT_ROOT = os.path.join(DATA, "bots")
+BOT_EXT = {"py","txt","md","json","jsonc","yml","yaml","toml","ini","cfg","conf","csv","db","sqlite",
+           "sqlite3","png","jpg","jpeg","gif","webp","ico","svg","mp3","mp4","ogg","wav","pdf",
+           "html","htm","css","js","xml","lock","gitignore","env.example"}
+BOT_TEXT_EXT = {"py","txt","md","json","yml","yaml","toml","ini","cfg","conf","csv","html","htm",
+                "css","js","xml","lock"}
+BOT_RESERVED_ENV = {"PATH","HOME","PYTHONPATH","PYTHONHOME","LD_PRELOAD","LD_LIBRARY_PATH",
+                    "DYLD_INSERT_LIBRARIES","USER","LOGNAME","SHELL","PWD","OLDPWD","TMPDIR"}
+_bot_procs = {}          # project_id -> {"proc":Popen,"started":ts,"restarts":[ts]}
+_bot_lock = threading.Lock()
+
+def bot_access(c, u):
+    """Admin sobsomoy; member-er active plan-e Bot Hosting ON + global ON thaklei."""
+    if not u: return False
+    if is_admin(u): return True
+    return setting(c, "bot_hosting_on") == "1" and plan_info(c, u)["bot"]
+def bot_limit(c, u):
+    """0 = Unlimited (Admin / limit 0 deya plan)."""
+    if is_admin(u): return 0
+    return plan_info(c, u)["bot_limit"]
+def bot_count(c, user_id):
+    return c.execute("SELECT COUNT(*) n FROM bot_projects WHERE user_id=?", (user_id,)).fetchone()["n"]
+def bot_live_status(pr):
+    with _bot_lock:
+        ent = _bot_procs.get(pr["id"])
+    if ent and ent["proc"].poll() is None: return "running"
+    return pr["status"] if pr["status"] in ("error",) else "stopped"
+def _bot_env_key(c):
+    k = setting(c, "bot_env_key")
+    if not k:
+        k = secrets.token_hex(32); set_setting(c, "bot_env_key", k); c.commit()
+    return bytes.fromhex(k)
+def _env_crypt(c, text):
+    # XOR keystream: DB-te token/env plain thakbe na, panel-eo masked.
+    key = _bot_env_key(c); data = text.encode(); out = bytearray(); ctr = 0
+    while len(out) < len(data):
+        out += hashlib.sha256(key + ctr.to_bytes(4, "big")).digest(); ctr += 1
+    return base64.b64encode(bytes(a ^ b for a, b in zip(data, out))).decode()
+def bot_env_save(c, env_dict):
+    return _env_crypt(c, json.dumps(env_dict or {})) if env_dict else ""
+def bot_env_load(c, pr):
+    try:
+        raw = pr["env"] or ""
+        if not raw: return {}
+        return json.loads(_env_decrypt(c, raw))
+    except Exception:
+        return {}
+def _env_decrypt(c, raw):
+    key = _bot_env_key(c); data = base64.b64decode(raw); out = bytearray(); ctr = 0
+    while len(out) < len(data):
+        out += hashlib.sha256(key + ctr.to_bytes(4, "big")).digest(); ctr += 1
+    return bytes(a ^ b for a, b in zip(data, out)).decode()
+def parse_env_text(text):
+    """KEY=VALUE line. Bhul hole (None, error)."""
+    env = {}
+    for line in str(text or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"): continue
+        if "=" not in line: return None, f"Env line ঠিক নেই: {line[:40]} — KEY=VALUE এভাবে দাও"
+        k, v = line.split("=", 1); k = k.strip(); v = v.strip().strip('"').strip("'")
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+            return None, f"Env নাম ঠিক নেই: {k[:40]}"
+        if k.upper() in BOT_RESERVED_ENV:
+            return None, f"{k} env দেওয়া যাবে না (server-এর নিজের)"
+        if len(v) > 2000: return None, f"{k}-এর value অনেক বড়"
+        env[k] = v
+        if len(env) > 50: return None, "Env সর্বোচ্চ 50টা"
+    return env, ""
+def valid_bot_token(tok):
+    return bool(re.fullmatch(r"\d{5,}:[A-Za-z0-9_-]{20,}", tok or ""))
+def bot_entry_detect(paths):
+    for cand in ("main.py", "bot.py", "app.py", "run.py", "index.py", "__main__.py"):
+        if cand in paths: return cand
+    root_py = sorted(p for p in paths if "/" not in p and p.lower().endswith(".py"))
+    if root_py: return root_py[0]
+    any_py = sorted(p for p in paths if p.lower().endswith(".py"))
+    return any_py[0] if any_py else ""
+def parse_bot_upload(payload):
+    """ZIP/files payload -> ({path:bytes}, error)."""
+    items = {}
+    try:
+        if payload.get("zip"):
+            data = base64.b64decode(payload.get("data", ""), validate=True)
+            if len(data) > 12 * 1024 * 1024: return None, "ZIP 12 MB-এর বেশি হবে না"
+            zf = zipfile.ZipFile(io.BytesIO(data))
+            infos = [i for i in zf.infolist() if not i.is_dir()]
+            if len(infos) > 500: return None, "ZIP-এ 500 ফাইলের বেশি হবে না"
+            tops = {i.filename.replace("\\", "/").strip("/").split("/")[0] for i in infos}
+            strip_root = len(tops) == 1 and all("/" in i.filename.replace("\\", "/").strip("/") for i in infos)
+            for info in infos:
+                rel = info.filename.replace("\\", "/").strip("/")
+                if strip_root: rel = rel.split("/", 1)[1]
+                if rel.rsplit("/", 1)[-1] in (".env",) or "/__pycache__/" in "/" + rel:
+                    continue
+                rel = clean_rel_path(rel)
+                if not rel: continue
+                if file_ext(rel) and file_ext(rel) not in BOT_EXT and \
+                   rel.rsplit("/", 1)[-1] not in ("requirements.txt", "Dockerfile", "Procfile", "LICENSE"):
+                    continue
+                if info.file_size > 10 * 1024 * 1024: return None, f"{rel} 10 MB-এর বেশি"
+                items[rel] = zf.read(info)
+        else:
+            flist = payload.get("files") or []
+            if not flist or len(flist) > 500: return None, "ফাইল সিলেক্ট করো (সর্বোচ্চ 500টা)"
+            for fo in flist:
+                rel = clean_rel_path(str(fo.get("path", "")).replace("\\", "/"))
+                if not rel: return None, f"ফাইলের নাম ঠিক নেই: {fo.get('path','')}"
+                if file_ext(rel) and file_ext(rel) not in BOT_EXT and \
+                   rel.rsplit("/", 1)[-1] not in ("requirements.txt", "Dockerfile", "Procfile", "LICENSE"):
+                    return None, f"এই ফাইল bot hosting-এ হবে না: {rel}"
+                data = base64.b64decode(fo.get("data", ""), validate=True)
+                if len(data) > 10 * 1024 * 1024: return None, f"{rel} 10 MB-এর বেশি"
+                items[rel] = data
+    except Exception:
+        return None, "ZIP/ফাইল ঠিক নেই, আবার চেষ্টা করো"
+    if not items: return None, "Bot-এর ফাইল পাওয়া যায়নি — Python (.py) ফাইল দাও"
+    if sum(len(v) for v in items.values()) > 12 * 1024 * 1024:
+        return None, "মোট 12 MB-এর বেশি হবে না"
+    if not bot_entry_detect(list(items)):
+        return None, "Python ফাইল (.py) পাওয়া যায়নি — main.py / bot.py দাও"
+    return items, ""
+def bot_dir(pid):
+    assert re.fullmatch(r"[A-Za-z0-9]+", pid or "")
+    return os.path.join(BOT_ROOT, pid)
+def _bot_uid(user_id):
+    # Prottek member alada uid: ekjoner bot onnojoner file/database porte parbe na.
+    return 20000 + (int(user_id) % 40000)
+def _bot_log_append(pid, text):
+    try:
+        os.makedirs(bot_dir(pid), exist_ok=True)
+        with open(os.path.join(bot_dir(pid), "bot.log"), "a", errors="ignore") as fh:
+            fh.write(text if text.endswith("\n") else text + "\n")
+    except Exception:
+        pass
+def bot_log_tail(c, pr, lines=200):
+    path = os.path.join(bot_dir(pr["id"]), "bot.log")
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, 2); size = fh.tell()
+            fh.seek(max(0, size - 262144))
+            text = fh.read().decode(errors="ignore")
+    except Exception:
+        return ""
+    env = bot_env_load(c, pr)
+    for v in env.values():
+        if v and len(str(v)) >= 6: text = text.replace(str(v), "••••••")
+    text = re.sub(r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b", "••••••", text)
+    return "\n".join(text.splitlines()[-lines:])
+def _bot_limits():
+    if resource is None: return
+    try: resource.setrlimit(resource.RLIMIT_AS, (1024 * 1024 * 1024, 1024 * 1024 * 1024))
+    except Exception: pass
+    try: resource.setrlimit(resource.RLIMIT_FSIZE, (20 * 1024 * 1024, 20 * 1024 * 1024))
+    except Exception: pass
+    try: resource.setrlimit(resource.RLIMIT_NOFILE, (512, 512))
+    except Exception: pass
+    try: resource.setrlimit(resource.RLIMIT_NPROC, (128, 128))
+    except Exception: pass
+    try: resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except Exception: pass
+def _bot_materialize(c, pr):
+    """DB theke file bot folder-e bosay (.deps + log rekhe baki fresh)."""
+    d = bot_dir(pr["id"]); os.makedirs(BOT_ROOT, exist_ok=True)
+    # Bot-er alada uid jeno nijer folder-e dhukte pare (database 600, onner bot 700)
+    for _d in (DATA, BOT_ROOT):
+        try: os.chmod(_d, 0o755)
+        except Exception: pass
+    os.makedirs(d, exist_ok=True)
+    for name in os.listdir(d):
+        if name in (".deps", ".deps_hash", "bot.log"): continue
+        path = os.path.join(d, name)
+        if os.path.isdir(path) and not os.path.islink(path): shutil.rmtree(path, ignore_errors=True)
+        else:
+            try: os.remove(path)
+            except Exception: pass
+    rows = c.execute("SELECT path,content FROM bot_files WHERE project_id=?", (pr["id"],)).fetchall()
+    for r in rows:
+        rel = clean_rel_path(r["path"])
+        if not rel: continue
+        dest = os.path.join(d, rel)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with open(dest, "wb") as fh: fh.write(bytes(r["content"] or b""))
+    uid = _bot_uid(pr["user_id"])
+    if os.geteuid() == 0:
+        for root, dirs, files in os.walk(d):
+            try: os.chown(root, uid, uid); os.chmod(root, 0o700)
+            except Exception: pass
+            for fn in files:
+                fp = os.path.join(root, fn)
+                try: os.chown(fp, uid, uid); os.chmod(fp, 0o600)
+                except Exception: pass
+    return d
+def bot_start(pid, manual=False):
+    """(ok, msg). Plan/ban/global check shoho."""
+    with _bot_lock:
+        ent = _bot_procs.get(pid)
+        if ent and ent["proc"].poll() is None: return True, "Bot আগেই চলছে"
+    c = db()
+    pr = c.execute("""SELECT bp.*,u.banned,u.plan_id,u.plan_name,u.plan_until,u.plan_sites,
+                      u.plan_cpanel,u.plan_storage_mb,u.plan_bot,u.plan_bot_limit,u.telegram_id owner_tg
+                      FROM bot_projects bp JOIN users u ON u.id=bp.user_id WHERE bp.id=?""",
+                   (pid,)).fetchone()
+    if not pr: c.close(); return False, "Bot পাওয়া যায়নি"
+    owner = {k: pr[k] for k in ("plan_id","plan_name","plan_until","plan_sites","plan_cpanel",
+                                "plan_storage_mb","plan_bot","plan_bot_limit")}
+    owner["telegram_id"] = pr["owner_tg"]; owner["id"] = pr["user_id"]
+    if pr["banned"] and not is_admin(owner):
+        c.execute("UPDATE bot_projects SET status='stopped',desired=0,last_error=? WHERE id=?",
+                  ("আইডি ব্যান", pid)); c.commit(); c.close()
+        return False, "আইডি ব্যান করা হয়েছে"
+    if not bot_access(c, owner):
+        c.execute("UPDATE bot_projects SET status='stopped',last_error=? WHERE id=?",
+                  ("Plan-এ Bot Hosting নেই / মেয়াদ শেষ", pid)); c.commit(); c.close()
+        return False, "Plan-এ Bot Hosting নেই — Bot Hosting-ওয়ালা plan কিনো"
+    paths = [r["path"] for r in c.execute("SELECT path FROM bot_files WHERE project_id=?", (pid,))]
+    entry = pr["entry"] if pr["entry"] in paths else bot_entry_detect(paths)
+    if not entry:
+        c.execute("UPDATE bot_projects SET status='error',desired=0,last_error=? WHERE id=?",
+                  ("Python ফাইল (.py) নেই", pid)); c.commit(); c.close()
+        return False, "Python ফাইল (.py) নেই — main.py আপলোড করো"
+    env_user = bot_env_load(c, pr)
+    d = _bot_materialize(c, pr)
+    uid = _bot_uid(pr["user_id"]); as_user = uid if os.geteuid() == 0 else None
+    # requirements.txt thakle package install (.deps folder-e, hash bodlalei abar)
+    req = os.path.join(d, "requirements.txt")
+    req_lines = []
+    if os.path.isfile(req):
+        try:
+            req_lines = [ln.strip() for ln in open(req, errors="ignore")
+                         if ln.strip() and not ln.strip().startswith("#")]
+        except Exception:
+            req_lines = []
+    if req_lines:
+        req_hash = hashlib.sha256(open(req, "rb").read()).hexdigest()
+        hash_file = os.path.join(d, ".deps_hash")
+        old_hash = open(hash_file).read().strip() if os.path.isfile(hash_file) else ""
+        if req_hash != old_hash:
+            _bot_log_append(pid, "[hosting] requirements.txt package install হচ্ছে...")
+            pip_env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+                       "HOME": d, "PIP_NO_CACHE_DIR": "1", "PYTHONUNBUFFERED": "1"}
+            for _k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "no_proxy", "NO_PROXY"):
+                if os.environ.get(_k): pip_env[_k] = os.environ[_k]
+            try:
+                r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir",
+                                    "--disable-pip-version-check", "--target", os.path.join(d, ".deps"),
+                                    "-r", req],
+                                   cwd=d, env=pip_env, timeout=180, capture_output=True, text=True,
+                                   user=as_user, group=as_user)
+                if r.returncode != 0:
+                    tail = "\n".join((r.stdout + r.stderr).splitlines()[-15:])
+                    _bot_log_append(pid, "[hosting] package install fail:\n" + tail)
+                    c.execute("UPDATE bot_projects SET status='error',desired=0,last_error=? WHERE id=?",
+                              ("requirements.txt package install হয়নি — log দেখো", pid))
+                    c.commit(); c.close()
+                    return False, "requirements.txt package install হয়নি — log দেখো"
+                with open(hash_file, "w") as fh: fh.write(req_hash)
+                if os.geteuid() == 0:
+                    try: os.chown(hash_file, uid, uid)
+                    except Exception: pass
+                _bot_log_append(pid, "[hosting] package install হয়ে গেছে")
+            except Exception as e:
+                _bot_log_append(pid, f"[hosting] package install fail: {e}")
+                c.execute("UPDATE bot_projects SET status='error',desired=0,last_error=? WHERE id=?",
+                          ("requirements.txt package install হয়নি — log দেখো", pid))
+                c.commit(); c.close()
+                return False, "requirements.txt package install হয়নি — log দেখো"
+    env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": d,
+           "PYTHONUNBUFFERED": "1", "PYTHONDONTWRITEBYTECODE": "1",
+           "PYTHONPATH": os.path.join(d, ".deps") + os.pathsep + d,
+           "LANG": "C.UTF-8", "TZ": "Asia/Dhaka", "BOT_HOSTING": "1"}
+    for k, v in (env_user or {}).items():
+        if k.upper() not in BOT_RESERVED_ENV: env[k] = str(v)
+    log_fh = open(os.path.join(d, "bot.log"), "ab")
+    if os.geteuid() == 0:
+        try: os.chown(os.path.join(d, "bot.log"), uid, uid)
+        except Exception: pass
+    _bot_log_append(pid, f"[hosting] Bot start হচ্ছে: python {entry}")
+    try:
+        proc = subprocess.Popen([sys.executable, "-u", entry], cwd=d, env=env,
+                                stdin=subprocess.DEVNULL, stdout=log_fh, stderr=subprocess.STDOUT,
+                                start_new_session=True, user=as_user, group=as_user,
+                                preexec_fn=_bot_limits if resource else None)
+    except Exception as e:
+        log_fh.close()
+        _bot_log_append(pid, f"[hosting] Bot start হয়নি: {e}")
+        c.execute("UPDATE bot_projects SET status='error',desired=0,last_error=? WHERE id=?",
+                  (f"Bot start হয়নি: {e}"[:200], pid)); c.commit(); c.close()
+        return False, "Bot start হয়নি — log দেখো"
+    log_fh.close()
+    with _bot_lock:
+        old = _bot_procs.get(pid, {})
+        _bot_procs[pid] = {"proc": proc, "started": time.time(),
+                           "restarts": [] if manual else old.get("restarts", [])}
+    c.execute("""UPDATE bot_projects SET status='running',desired=1,pid=?,entry=?,
+                 last_error='',updated=? WHERE id=?""",
+              (proc.pid, entry, int(time.time()), pid))
+    c.commit(); c.close()
+    return True, "Bot চালু হয়েছে"
+def bot_stop(pid, keep_desired=False, reason=""):
+    with _bot_lock:
+        ent = _bot_procs.pop(pid, None)
+    if ent and ent["proc"].poll() is None:
+        try: os.killpg(os.getpgid(ent["proc"].pid), signal.SIGTERM)
+        except Exception:
+            try: ent["proc"].terminate()
+            except Exception: pass
+        try: ent["proc"].wait(timeout=5)
+        except Exception:
+            try: os.killpg(os.getpgid(ent["proc"].pid), signal.SIGKILL)
+            except Exception:
+                try: ent["proc"].kill()
+                except Exception: pass
+            try: ent["proc"].wait(timeout=3)
+            except Exception: pass
+    _bot_log_append(pid, "[hosting] Bot বন্ধ করা হয়েছে" + (f" ({reason})" if reason else ""))
+    c = db()
+    if keep_desired:
+        c.execute("UPDATE bot_projects SET status='stopped',pid=0,last_error=?,updated=? WHERE id=?",
+                  (reason, int(time.time()), pid))
+    else:
+        c.execute("UPDATE bot_projects SET status='stopped',desired=0,pid=0,last_error=?,updated=? WHERE id=?",
+                  (reason, int(time.time()), pid))
+    c.commit(); c.close()
+    return True, "Bot বন্ধ হয়েছে"
+def bot_delete(pid):
+    bot_stop(pid)
+    c = db()
+    c.execute("DELETE FROM bot_files WHERE project_id=?", (pid,))
+    c.execute("DELETE FROM bot_projects WHERE id=?", (pid,))
+    c.commit(); c.close()
+    shutil.rmtree(bot_dir(pid), ignore_errors=True)
+def bot_monitor():
+    """Crash hole auto-restart (ghontay 5 bar), plan meyad/ban hole auto stop,
+    server restart hole desired bot abar chalu."""
+    time.sleep(2)
+    while True:
+        try:
+            c = db()
+            rows = c.execute("""SELECT bp.*,u.banned,u.plan_id,u.plan_name,u.plan_until,u.plan_sites,
+                                u.plan_cpanel,u.plan_storage_mb,u.plan_bot,u.plan_bot_limit,
+                                u.telegram_id owner_tg
+                                FROM bot_projects bp JOIN users u ON u.id=bp.user_id""").fetchall()
+            c.close()
+            for pr in rows:
+                pid = pr["id"]
+                owner = {k: pr[k] for k in ("plan_id","plan_name","plan_until","plan_sites",
+                                            "plan_cpanel","plan_storage_mb","plan_bot","plan_bot_limit")}
+                owner["telegram_id"] = pr["owner_tg"]; owner["id"] = pr["user_id"]
+                c2 = db(); allowed = bot_access(c2, owner) and not (pr["banned"] and not is_admin(owner)); c2.close()
+                with _bot_lock:
+                    ent = _bot_procs.get(pid)
+                running = bool(ent and ent["proc"].poll() is None)
+                if running and not allowed:
+                    bot_stop(pid, keep_desired=True, reason="Plan-এ Bot Hosting নেই / মেয়াদ শেষ / ব্যান")
+                    continue
+                if ent and ent["proc"].poll() is not None:
+                    code = ent["proc"].returncode
+                    _bot_log_append(pid, f"[hosting] Bot বন্ধ হয়ে গেছে (exit code {code})")
+                    with _bot_lock:
+                        _bot_procs.pop(pid, None)
+                    running = False
+                    if pr["desired"] and allowed:
+                        now = time.time()
+                        recent = [t for t in ent.get("restarts", []) if now - t < 3600]
+                        if len(recent) >= 5:
+                            c3 = db()
+                            c3.execute("""UPDATE bot_projects SET status='error',desired=0,pid=0,
+                                          last_error=? WHERE id=?""",
+                                       ("Bot বারবার crash করছে — log দেখে ঠিক করে আবার Start দাও", pid))
+                            c3.commit(); c3.close()
+                            _bot_log_append(pid, "[hosting] বারবার crash, auto-restart বন্ধ। Log দেখো।")
+                            continue
+                        if now - ent.get("started", 0) >= 10 or not recent:
+                            with _bot_lock:
+                                _bot_procs[pid] = {"proc": ent["proc"], "started": ent["started"],
+                                                   "restarts": recent + [now]}
+                            c3 = db()
+                            c3.execute("UPDATE bot_projects SET restarts=restarts+1 WHERE id=?", (pid,))
+                            c3.commit(); c3.close()
+                            _bot_log_append(pid, "[hosting] Auto-restart হচ্ছে...")
+                            bot_start(pid)
+                            continue
+                    else:
+                        c3 = db()
+                        c3.execute("""UPDATE bot_projects SET status=?,pid=0,last_error=? WHERE id=?""",
+                                   ("error" if code else "stopped",
+                                    f"Bot বন্ধ হয়ে গেছে (exit code {code}) — log দেখো" if code else "", pid))
+                        c3.commit(); c3.close()
+                        continue
+                if pr["desired"] and allowed and not running:
+                    # Crash-er por ontoto 10 second opekkha (rapid loop bondho)
+                    last_r = max(ent.get("restarts", [0])) if ent else 0
+                    if time.time() - last_r >= 10:
+                        bot_start(pid)
+                # log file boro hole tail rekhe chhoto koro
+                try:
+                    lp = os.path.join(bot_dir(pid), "bot.log")
+                    if os.path.isfile(lp) and os.path.getsize(lp) > 512 * 1024:
+                        with open(lp, "rb") as fh:
+                            fh.seek(-131072, 2); tail = fh.read()
+                        with open(lp, "wb") as fh: fh.write(tail)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        time.sleep(5)
+
+
 class H(BaseHTTPRequestHandler):
     server_version = "Server"; sys_version = ""
     _csp = ("default-src 'self'; script-src 'self' 'unsafe-inline' https://telegram.org; "
@@ -984,8 +1557,8 @@ class H(BaseHTTPRequestHandler):
         msg, err = q.get("msg", ""), q.get("err", "")
         if u and u["banned"] and not is_admin(u) and not p.startswith(("/s/", "/h/")):
             return self.send_html(gate_html(c, "আইডি ব্যান করা হয়েছে। সাপোর্টে যোগাযোগ করো।"), 403)
-        if u and p in ("/", "/sites", "/create", "/deposit", "/profile", "/plan", "/refer", "/cpanel") or \
-           (u and (p.startswith(("/edit/", "/cpanel/")) or p.startswith("/deposit/verify/"))):
+        if u and p in ("/", "/sites", "/create", "/deposit", "/profile", "/plan", "/refer", "/cpanel", "/bot") or \
+           (u and (p.startswith(("/edit/", "/cpanel/", "/bot/")) or p.startswith("/deposit/verify/"))):
             missing = force_join_missing(c, u, fresh=q.get("recheck") == "1")
             if missing: return self.join_gate(c, u, missing)
         if p in ("/img/bkash.png", "/img/nagad.jpg", "/img/rocket.jpg"):
@@ -998,8 +1571,11 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 return self.send_html("404", 404)
         if p == "/health":
+            with _bot_lock:
+                bots_running = sum(1 for e in _bot_procs.values() if e["proc"].poll() is None)
             return self.send_json({"ok": True, "service": "html-hosting", "db_on_volume": DATA == "/data",
-                                   "bot_configured": bool(BOT_TOKEN), "public_url": bool(PUBLIC_URL)})
+                                   "bot_configured": bool(BOT_TOKEN), "public_url": bool(PUBLIC_URL),
+                                   "bots_running": bots_running})
         if p.startswith("/s/"):
             sid = p[3:].strip("/")
             r = c.execute("""SELECT s.* FROM sites s JOIN users u ON u.id=s.user_id
@@ -1080,8 +1656,8 @@ class H(BaseHTTPRequestHandler):
                 {"zip","rar","7z","tar","gz","doc","docx","xls","xlsx","ppt","pptx","odt","apk","bin"} else ""
             c.close(); return self.send_bytes(data, ctype, cache=60, download_name=dl)
         if p == "/logout": return self.redirect("/", "token=; Path=/; Max-Age=0; SameSite=Lax")
-        if not u and (p in ("/", "/sites", "/create", "/deposit", "/profile", "/plan", "/refer", "/admin", "/cpanel")
-                      or p.startswith(("/edit/", "/cpanel/")) or p.startswith("/deposit/verify/")):
+        if not u and (p in ("/", "/sites", "/create", "/deposit", "/profile", "/plan", "/refer", "/admin", "/cpanel", "/bot")
+                      or p.startswith(("/edit/", "/cpanel/", "/bot/")) or p.startswith("/deposit/verify/")):
             # Telegram chara Chrome-e panel khulbe na, coding-o jabe na.
             return self.need_login(c)
         if p == "/":
@@ -1129,6 +1705,7 @@ class H(BaseHTTPRequestHandler):
             <div class=stat><div class="ic i1">{icon("crown",19)}</div><b>{plan_stat}</b><span>{plan_sub}</span></div></div>
             {create_card}
             <a class="btn bigbtn {'btn3' if (adm or pi['cpanel']) else 'btng'}" href=/cpanel style="margin:11px 0">{icon("server" if (adm or pi['cpanel']) else "lock",19)} {'cPanel খোলো — File Manager' if (adm or pi['cpanel']) else 'cPanel (Lock) — Plan দেখো'}</a>
+            <a class="btn bigbtn {'btnp' if (adm or pi['bot']) else 'btng'}" href=/bot style="margin:11px 0">{icon("bot" if (adm or pi['bot']) else "lock",19)} {'Bot Hosting খোলো — Python Bot' if (adm or pi['bot']) else 'Bot Hosting (Lock) — Plan দেখো'}</a>
             <div class=plancard><div class=pname>{icon("gift",18)}Refer করে আয় করো</div>
             <p class=small>বন্ধুকে refer link দাও। সে plan কিনলেই তুমি bonus + commission পাবে।</p>
             <a class="btn bigbtn btnp" href=/refer>{icon("share",18)} আমার Refer Link</a></div>"""
@@ -1176,7 +1753,8 @@ class H(BaseHTTPRequestHandler):
                 {f'<div class=progress><i style="width:{pct}%"></i></div>' if lim else ''}
                 <div class=pfeat>{icon("check",16)}Hosting চালু আছে</div>
                 <div class=pfeat>{icon("server" if pi['cpanel'] else "lock",16)}{'cPanel চালু — Storage ' + ('Unlimited' if not pi['storage_mb'] else str(pi['storage_mb']) + ' MB') if pi['cpanel'] else 'cPanel Lock — cPanel-ওয়ালা plan কিনলে খুলবে'}</div>
-                {'<a class="btn btn3" href=/cpanel>' + icon("server",16) + ' cPanel খোলো</a>' if pi['cpanel'] else ''}</div>"""
+                <div class=pfeat>{icon("bot" if pi['bot'] else "lock",16)}{'Bot Hosting চালু — ' + ('Unlimited' if not pi['bot_limit'] else str(pi['bot_limit'])) + 'টা Python bot' if pi['bot'] else 'Bot Hosting Lock — Bot Hosting-ওয়ালা plan কিনলে খুলবে'}</div>
+                <div class=row>{'<a class="btn btn3" href=/cpanel>' + icon("server",16) + ' cPanel খোলো</a>' if pi['cpanel'] else ''}{'<a class="btn btnp" href=/bot>' + icon("bot",16) + ' Bot Hosting খোলো</a>' if pi['bot'] else ''}</div></div>"""
             else:
                 cur = f"""<div class=plancard><div class=pname>{icon("crown",18)}আমার Plan</div>
                 <div class=pprice style="font-size:24px">{'মেয়াদ শেষ' if pi['name'] else 'Plan নেই'}</div>
@@ -1195,6 +1773,7 @@ class H(BaseHTTPRequestHandler):
                 <div class=pfeat>{icon("check",16)}{pl['days']} দিন মেয়াদ{', মেয়াদ থাকলে দিন যোগ হবে' if pi['active'] else ''}</div>
                 <div class=pfeat>{icon("check",16)}All Coding Hosting — ZIP/সব ফাইল, নিজের লিংক</div>
                 {'<div class=pfeat>' + icon("server",16) + 'cPanel — বড় সাইট, File Manager, Storage ' + ('Unlimited' if not pl['storage_mb'] else str(pl['storage_mb']) + ' MB') + '</div>' if pl['cpanel'] else '<div class=pfeat>' + icon("lock",16) + 'cPanel নেই (All Coding Hosting চলবে)</div>'}
+                {'<div class=pfeat>' + icon("bot",16) + 'Bot Hosting — ' + ('Unlimited' if not pl['bot_limit'] else str(pl['bot_limit'])) + 'টা Python bot, 24 ঘণ্টা চালু</div>' if pl['bot'] else '<div class=pfeat>' + icon("lock",16) + 'Bot Hosting নেই</div>'}
                 {btn}</div>"""
             body = f"""<div class=hero><div class=lab>আমার ব্যালেন্স</div><div class=amt>{money(u['balance'])}</div>
             <div class=row><a class=wbtn href=/deposit>{icon("plus",17)}ডিপোজিট</a></div></div>
@@ -1232,7 +1811,10 @@ class H(BaseHTTPRequestHandler):
             cp_btn = (f'<a class="btn bigbtn btn3" href=/cpanel style="margin:4px 0 11px">{icon("server",19)} cPanel খোলো — File Manager</a>'
                       if (is_admin(u) or pi_s["cpanel"]) else
                       f'<a class="btn bigbtn btng" href=/cpanel style="margin:4px 0 11px">{icon("lock",19)} cPanel (Lock) — Plan দেখো</a>')
-            return self.send_html(page(c, "My Sites", "<h2>আমার সাইট</h2>" + cp_btn +
+            bot_btn = (f'<a class="btn bigbtn btnp" href=/bot style="margin:4px 0 11px">{icon("bot",19)} Bot Hosting খোলো — Python Bot</a>'
+                       if (is_admin(u) or pi_s["bot"]) else
+                       f'<a class="btn bigbtn btng" href=/bot style="margin:4px 0 11px">{icon("lock",19)} Bot Hosting (Lock) — Plan দেখো</a>')
+            return self.send_html(page(c, "My Sites", "<h2>আমার সাইট</h2>" + cp_btn + bot_btn +
                 (items or "<div class=card>এখনো সাইট নেই। <a href=/create>তৈরি করো</a></div>"),
                 u, "sites", msg=msg, err=err))
         if p == "/create" or p.startswith("/edit/"):
@@ -1313,7 +1895,8 @@ class H(BaseHTTPRequestHandler):
             elif pi["active"]:
                 plan_line = (f"{esc(pi['name'])} plan · {'Lifetime' if pi['lifetime'] else str(pi['days_left']) + ' দিন বাকি'} · "
                              f"সাইট {n}/{'Unlimited' if not pi['sites'] else pi['sites']} · "
-                             f"{'cPanel চালু, Storage ' + ('Unlimited' if not pi['storage_mb'] else str(pi['storage_mb']) + ' MB') if pi['cpanel'] else 'cPanel Lock'}")
+                             f"{'cPanel চালু, Storage ' + ('Unlimited' if not pi['storage_mb'] else str(pi['storage_mb']) + ' MB') if pi['cpanel'] else 'cPanel Lock'} · "
+                             f"{'Bot Hosting চালু (' + ('Unlimited' if not pi['bot_limit'] else str(pi['bot_limit'])) + ' bot)' if pi['bot'] else 'Bot Hosting Lock'}")
             else:
                 plan_line = "Plan নেই — hosting করতে plan কিনো" if not pi["name"] else f"{esc(pi['name'])} plan-এর মেয়াদ শেষ"
             body = f"""<div class=card style="text-align:center">
@@ -1330,6 +1913,7 @@ class H(BaseHTTPRequestHandler):
             <p class=small>Refer link শেয়ার করে bonus + commission আয় করো।</p>
             <a class="btn bigbtn btnp" href=/refer>{icon("share",18)} Refer Link দেখো</a></div>
             <a class="btn bigbtn {'btn3' if (is_admin(u) or pi['cpanel']) else 'btng'}" href=/cpanel style="margin:11px 0">{icon("server" if (is_admin(u) or pi['cpanel']) else "lock",19)} {'cPanel খোলো — File Manager' if (is_admin(u) or pi['cpanel']) else 'cPanel (Lock) — Plan দেখো'}</a>
+            <a class="btn bigbtn {'btnp' if (is_admin(u) or pi['bot']) else 'btng'}" href=/bot style="margin:11px 0">{icon("bot" if (is_admin(u) or pi['bot']) else "lock",19)} {'Bot Hosting খোলো — Python Bot' if (is_admin(u) or pi['bot']) else 'Bot Hosting (Lock) — Plan দেখো'}</a>
 """
             return self.send_html(page(c, "Profile", body, u, "profile", msg=msg, err=err))
         mh = re.match(r"^/hosting/([A-Za-z0-9]+)/export\.zip$", p)
@@ -1343,6 +1927,23 @@ class H(BaseHTTPRequestHandler):
                     z.writestr(r["path"], bytes(r["content"] or b""))
             return self.send_bytes(buf.getvalue(), "application/zip", cache=0,
                                    download_name=f"{pr['name']}.zip")
+        if p == "/bot":
+            return self.bot_home(c, u, msg, err)
+        mb = re.match(r"^/bot/([A-Za-z0-9]+)(?:/(edit|export\.zip))?$", p)
+        if mb:
+            pid_b, act_b = mb.groups()
+            if act_b == "edit": return self.bot_edit(c, u, pid_b, q, msg, err)
+            if act_b == "export.zip":
+                if not bot_access(c, u): return self.bot_lock(c, u)
+                pr = c.execute("SELECT * FROM bot_projects WHERE id=? AND user_id=?", (pid_b, u["id"])).fetchone()
+                if not pr: return self.send_html("404", 404)
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+                    for r in c.execute("SELECT * FROM bot_files WHERE project_id=?", (pid_b,)):
+                        z.writestr(r["path"], bytes(r["content"] or b""))
+                return self.send_bytes(buf.getvalue(), "application/zip", cache=0,
+                                       download_name=f"{pr['name']}.zip")
+            return self.bot_detail(c, u, pid_b, msg, err)
         if p == "/cpanel":
             return self.cpanel_home(c, u, msg, err)
         mcp = re.match(r"^/cpanel/([A-Za-z0-9]+)(?:/(edit|download|export\.zip))?$", p)
@@ -1563,6 +2164,156 @@ class H(BaseHTTPRequestHandler):
         <button class=bigbtn>{icon("check",18)} Save করো</button></form></div>"""
         return self.send_html(cpanel_page(c, u, "Edit File", body, tab="manager", msg=msg, err=err, pid=pid))
 
+    # ---------- Bot Hosting pages ----------
+    def bot_lock(self, c, u, msg="", err=""):
+        pi = plan_info(c, u)
+        if setting(c, "bot_hosting_on") != "1" and not is_admin(u):
+            why = "Bot Hosting এখন Admin বন্ধ রেখেছে। পরে আবার দেখো।"
+        elif pi["active"]:
+            why = f"তোমার <b>{esc(pi['name'])}</b> plan-এ Bot Hosting নেই। Bot Hosting আছে এমন plan কিনলেই খুলবে।"
+        elif pi["name"]:
+            why = f"তোমার <b>{esc(pi['name'])}</b> plan-এর মেয়াদ শেষ। আবার plan কিনলেই Bot Hosting খুলবে, bot আবার চালু হবে।"
+        else:
+            why = "Bot Hosting শুধু Bot Hosting-ওয়ালা plan কিনলেই খুলবে।"
+        cards = ""
+        for pl in c.execute("SELECT * FROM plans WHERE enabled=1 AND bot=1 ORDER BY price").fetchall():
+            cards += f"""<div class=plancard><div class=pname>{icon("bot",18)}{esc(pl['name'])} — Bot Hosting আছে</div>
+            <div class=pprice>{money(pl['price'])}<span> / {pl['days']} দিন</span></div>
+            <div class=pfeat>{icon("check",16)}Python bot hosting — {'Unlimited' if not pl['bot_limit'] else pl['bot_limit']}টা bot, 24 ঘণ্টা চালু</div>
+            <div class=pfeat>{icon("check",16)}Start/Stop/Restart + Log, crash হলে auto-restart</div>
+            <a class="btn bigbtn" href=/plan>{icon("crown",18)} এই Plan কিনো</a></div>"""
+        body = f"""<div class=card style="text-align:center;padding:30px 18px">
+        <div style="margin:auto;width:72px;height:72px;border-radius:20px;display:grid;place-items:center;color:#fff;background:linear-gradient(135deg,#fb923c,#ea580c)">{icon("lock",34)}</div>
+        <h2>Bot Hosting Lock আছে</h2><p class=small style="color:#5b6b8c">{why}</p>
+        <p class=small>ব্যালেন্স: <b>{money(u['balance'])}</b> · ব্যালেন্স কম হলে আগে ডিপোজিট করো।</p>
+        <div class=row style="justify-content:center"><a class="btn btng" href=/deposit>{icon("wallet",17)}ডিপোজিট</a>
+        <a class=btn href=/plan>{icon("crown",17)}সব Plan দেখো</a></div></div>
+        <h2>Bot Hosting-ওয়ালা Plan</h2>{cards or '<div class=card>এখনো Bot Hosting-ওয়ালা plan সেট হয়নি, Admin-কে বলো।</div>'}"""
+        return self.send_html(bot_page(c, u, "Bot Hosting Lock", body, tab="home", msg=msg, err=err))
+
+    def bot_home(self, c, u, msg="", err=""):
+        if not bot_access(c, u): return self.bot_lock(c, u, msg, err)
+        pi = plan_info(c, u); adm = is_admin(u)
+        limit = bot_limit(c, u); n = bot_count(c, u["id"])
+        rows = ""; running = 0
+        for pr in c.execute("SELECT * FROM bot_projects WHERE user_id=? ORDER BY created DESC", (u["id"],)).fetchall():
+            st = bot_live_status(pr); running += 1 if st == "running" else 0
+            nf = c.execute("SELECT COUNT(*) n,COALESCE(SUM(size),0) t FROM bot_files WHERE project_id=?",
+                           (pr["id"],)).fetchone()
+            dot = "run" if st == "running" else ("err" if st == "error" else "stop")
+            label = "চলছে" if st == "running" else ("Error" if st == "error" else "বন্ধ")
+            rows += f"""<div class=card><div class=row><div class="ic i5" style="width:38px;height:38px;border-radius:12px;display:grid;place-items:center;color:#fff">{icon("bot",19)}</div>
+            <div style="flex:1;min-width:140px"><b>{esc(pr['name'])}</b>
+            <span class="badge {'on' if st=='running' else ('off' if st=='error' else 'pend')}"><span class="dot {dot}"></span>{label}</span>
+            <div class=small>{esc(pr['entry'] or 'main.py')} · {nf['n']}টা ফাইল · {fmt_bytes(nf['t'])}</div>
+            {f'<div class=small style="color:#be123c">{esc(pr["last_error"])}</div>' if pr['last_error'] and st != 'running' else ''}</div></div>
+            <div class=row><a class="btn btnp" href=/bot/{pr['id']}>{icon("bot",16)}Bot খোলো</a>
+            {f'<form class=inline method=post action=/bot/{pr["id"]}/stop><button class=btnr>{icon("x",16)}Stop</button></form>' if st == 'running' else f'<form class=inline method=post action=/bot/{pr["id"]}/start><button class=btn3>{icon("bolt",16)}Start</button></form>'}
+            <form class=inline method=post action=/bot/{pr['id']}/restart><button class=btn2>{icon("refresh",16)}Restart</button></form></div></div>"""
+        plan_txt = ("Admin — সব খোলা" if adm else
+                    f"{esc(pi['name'])} plan · {'Lifetime' if pi['lifetime'] else str(pi['days_left']) + ' দিন বাকি'} · "
+                    f"Bot {n}/{'Unlimited' if not limit else limit}")
+        body = f"""<div class=hero><div class=lab>Bot Hosting — Python Bot</div>
+        <div class=amt>{running}টা bot চলছে</div>
+        <div class=row><span class=wbtn>{icon("bot",17)}{plan_txt}</span></div></div>
+        <div class=grid>
+        <div class=stat><div class="ic i5">{icon("bot",18)}</div><b>{n}</b><span>মোট Bot</span></div>
+        <div class=stat><div class="ic i3">{icon("bolt",18)}</div><b>{running}</b><span>চলছে</span></div>
+        <div class=stat><div class="ic i1">{icon("crown",18)}</div><b>{'Unlimited' if not limit else limit}</b><span>Bot Limit</span></div></div>
+        <div class=card botbox id=create><div class=sec><div class="ic i5">{icon("plus",18)}</div><h3>নতুন Python Bot তৈরি</h3></div>
+        <label>Bot-এর নাম</label><input class=bname placeholder="যেমন: My Telegram Bot">
+        <label>BOT_TOKEN (BotFather থেকে — chat-এ দিও না, এখানেই দাও)</label>
+        <input class=btoken type=password autocomplete=off placeholder="123456789:AA...">
+        <label>আরো Env (চাইলে, প্রতি line-এ KEY=VALUE)</label>
+        <textarea class=benv rows=3 placeholder="API_KEY=..."></textarea>
+        <div class=upload onclick="this.parentNode.querySelector('.bfiles').click()"><b>{icon("archive",18)} Bot ZIP / Python ফাইল আপলোড</b><span class=bfname>ট্যাপ করে ZIP বা .py ফাইল সিলেক্ট করো (মোট সর্বোচ্চ 11 MB)</span></div>
+        <input type=file class=bfiles multiple style="display:none"
+          onchange="this.parentNode.querySelector('.bfname').textContent=[].slice.call(this.files).map(function(f){{return f.name;}}).join(', ')">
+        <div class=switch><label>তৈরি হলেই bot চালু করো</label><input type=checkbox class=bstart checked></div>
+        <button class="bigbtn btnp" onclick="botCreate(this)">{icon("bot",18)} Bot তৈরি করে চালু করুন</button>
+        <div class="small bmsg" style="margin-top:8px"></div>
+        <p class=small>ZIP-এ <b>main.py</b> (বা bot.py) থাকতে হবে। <b>requirements.txt</b> থাকলে package নিজে install হবে।
+        Token/env encrypted থাকে, panel-এ masked দেখায়, log-এও token লুকানো থাকে।
+        Plan-এর মেয়াদ শেষ হলে bot বন্ধ হবে, ফাইল থাকবে — আবার plan কিনলে চালু হবে।</p></div>
+        <h2 id=bots>আমার Bot</h2>{rows or '<div class=card>এখনো bot নেই। উপরে ZIP/Python ফাইল দিয়ে প্রথম bot তৈরি করো।</div>'}"""
+        return self.send_html(bot_page(c, u, "Bot Hosting", body, tab="home", msg=msg, err=err))
+
+    def bot_detail(self, c, u, pid, msg="", err=""):
+        if not bot_access(c, u): return self.bot_lock(c, u, msg, err)
+        pr = c.execute("SELECT * FROM bot_projects WHERE id=? AND user_id=?", (pid, u["id"])).fetchone()
+        if not pr: return self.redirect("/bot?err=" + quote("Bot পাওয়া যায়নি"))
+        st = bot_live_status(pr)
+        dot = "run" if st == "running" else ("err" if st == "error" else "stop")
+        label = "চলছে (Running)" if st == "running" else ("Error — log দেখো" if st == "error" else "বন্ধ (Stopped)")
+        files = c.execute("SELECT * FROM bot_files WHERE project_id=? ORDER BY path", (pid,)).fetchall()
+        env = bot_env_load(c, pr)
+        tok = str(env.get("BOT_TOKEN", ""))
+        tok_txt = ("সেট আছে ••••" + esc(tok[-4:])) if tok else "সেট নেই"
+        other_keys = [k for k in env if k != "BOT_TOKEN"]
+        py_files = [r["path"] for r in files if r["path"].lower().endswith(".py")]
+        entry_opts = "".join(f'<option value="{esc(pth)}" {"selected" if pth == pr["entry"] else ""}>{esc(pth)}</option>'
+                             for pth in py_files)
+        file_rows = ""
+        for r in files:
+            edit = (f'<a class="btn btng" href="/bot/{pid}/edit?path={quote(r["path"])}">{icon("edit",15)}Edit</a>'
+                    if file_ext(r["path"]) in BOT_TEXT_EXT and r["size"] <= 1024 * 1024 else "")
+            file_rows += f"""<div class=card style="padding:12px 14px"><div class=row>
+            <div style="flex:1;min-width:150px"><b class=mono>{esc(r['path'])}</b>
+            <div class=small>{fmt_bytes(r['size'])}</div></div>{edit}
+            <form class=inline method=post action=/bot/{pid}/delete-file onsubmit="return confirm('File delete hobe?')">
+            <input type=hidden name=path value="{esc(r['path'])}"><button class=btnr>{icon("trash",15)}Delete</button></form></div></div>"""
+        log = bot_log_tail(c, pr)
+        body = f"""<div class=hero><div class=lab>Python Bot</div><div class=amt>{esc(pr['name'])}</div>
+        <div class=row><span class=wbtn><span class="dot {dot}"></span>{label}</span>
+        <span class=gbtn>{icon("file",16)}{esc(pr['entry'] or 'main.py')}</span></div></div>
+        {f'<div class=err>{esc(pr["last_error"])}</div>' if pr['last_error'] and st != 'running' else ''}
+        <div class=card><div class=row>
+        <form class=inline method=post action=/bot/{pid}/start><button class=btn3>{icon("bolt",17)}Start</button></form>
+        <form class=inline method=post action=/bot/{pid}/restart><button class=btn2>{icon("refresh",17)}Restart</button></form>
+        <form class=inline method=post action=/bot/{pid}/stop><button class=btnr>{icon("x",17)}Stop</button></form>
+        <a class="btn btng" href=/bot/{pid}/export.zip>{icon("archive",17)}ZIP Download</a></div>
+        <p class=small>Crash হলে নিজে auto-restart হবে (ঘণ্টায় সর্বোচ্চ 5 বার)। Server restart হলেও চালু bot আবার উঠবে।
+        Plan-এর মেয়াদ শেষ / ব্যান হলে bot বন্ধ হবে।</p></div>
+        <div class=card><div class=sec><div class="ic i6">{icon("file",18)}</div><h3>Bot Log</h3></div>
+        <pre class=log>{esc(log) or 'এখনো log নেই — Start দিলে এখানে দেখাবে।'}</pre>
+        <a class="btn btn2" href=/bot/{pid}>{icon("refresh",16)}Log Refresh</a></div>
+        <div class=card><div class=sec><div class="ic i1">{icon("lock",18)}</div><h3>BOT_TOKEN / Env</h3></div>
+        <form method=post action=/bot/{pid}/env>
+        <label>BOT_TOKEN — {tok_txt} (নতুন বসালে বদলাবে, খালি রাখলে আগেরটাই থাকবে)</label>
+        <input name=bot_token type=password autocomplete=off placeholder="নতুন BOT_TOKEN (চাইলে)">
+        <label>আরো Env — এখন আছে: {esc(", ".join(other_keys)) or "নেই"} (খালি রাখলে আগের env থাকবে, নতুন লিখলে পুরোটা বদলাবে)</label>
+        <textarea name=env rows=3 placeholder="KEY=VALUE"></textarea>
+        <label>Main file (entry)</label><select name=entry>{entry_opts}</select>
+        <button class=bigbtn>{icon("check",17)} Save করে Restart</button></form>
+        <p class=small>Token/env encrypted থাকে, কাউকে দেখানো হয় না। Chat-এ token দিও না।</p></div>
+        <div class=card botbox><div class=sec><div class="ic i3">{icon("upload",18)}</div><h3>নতুন ফাইল আপলোড (সব বদলে যাবে)</h3></div>
+        <div class=upload onclick="this.parentNode.querySelector('.bfiles').click()"><b>{icon("archive",18)} Bot ZIP / Python ফাইল</b><span class=bfname>ট্যাপ করে সিলেক্ট করো (মোট সর্বোচ্চ 11 MB)</span></div>
+        <input type=file class=bfiles multiple style="display:none"
+          onchange="this.parentNode.querySelector('.bfname').textContent=[].slice.call(this.files).map(function(f){{return f.name;}}).join(', ')">
+        <button class="bigbtn btn3" onclick="botUpload(this,'{pid}')">{icon("upload",17)} Upload করে Restart</button>
+        <div class="small bmsg" style="margin-top:8px"></div></div>
+        <h2>Bot-এর ফাইল ({len(files)})</h2>{file_rows or '<div class=card>ফাইল নেই</div>'}
+        <div class=card><form method=post action=/bot/{pid}/delete onsubmit="return confirm('Bot + sob file delete hobe?')">
+        <button class="bigbtn btnr">{icon("trash",17)} Bot Delete করো</button></form></div>"""
+        return self.send_html(bot_page(c, u, pr["name"], body, tab="detail", msg=msg, err=err, pid=pid))
+
+    def bot_edit(self, c, u, pid, q, msg="", err=""):
+        if not bot_access(c, u): return self.bot_lock(c, u)
+        pr = c.execute("SELECT * FROM bot_projects WHERE id=? AND user_id=?", (pid, u["id"])).fetchone()
+        path = clean_rel_path(q.get("path", ""))
+        if not pr or not path: return self.redirect("/bot?err=" + quote("ফাইল পাওয়া যায়নি"))
+        r = c.execute("SELECT * FROM bot_files WHERE project_id=? AND path=?", (pid, path)).fetchone()
+        if not r: return self.redirect(f"/bot/{pid}?err=" + quote("ফাইল পাওয়া যায়নি"))
+        try: text = bytes(r["content"] or b"").decode()
+        except Exception: return self.redirect(f"/bot/{pid}?err=" + quote("এই ফাইল edit করা যাবে না"))
+        body = f"""<div class=card><div class=row><a class="btn btns" href=/bot/{pid}>{icon("back",16)}Bot-এ ফিরো</a>
+        <b class=mono>{esc(path)}</b></div>
+        <form method=post action=/bot/{pid}/save-file><input type=hidden name=path value="{esc(path)}">
+        <textarea class=code name=content rows=18>{esc(text)}</textarea>
+        <button class=bigbtn>{icon("check",17)} Save করে Restart</button></form></div>"""
+        return self.send_html(bot_page(c, u, "Edit File", body, tab="detail", msg=msg, err=err, pid=pid))
+
+
     def admin_body(self, c, tab):
         if tab == "users":
             plan_opts = "".join(f'<option value={pl["id"]}>{esc(pl["name"])} — {money(pl["price"])} / {pl["days"]} দিন</option>'
@@ -1577,7 +2328,7 @@ class H(BaseHTTPRequestHandler):
                 {'<span class="badge off">BANNED</span>' if usr['banned'] else ''}
                 <div class=small>ব্যালেন্স {money(usr['balance'])} · সাইট {n} · TG {esc(usr['telegram_id'] or '-')}</div>
                 <div class=small>Plan: <b>{plan_txt}</b> · cPanel: <b>{'চালু' if upi['cpanel'] else 'Lock'}</b>
-                {'· Storage ' + fmt_bytes(cpanel_used(c, usr['id'])) + (' / ' + str(upi['storage_mb']) + ' MB' if upi['storage_mb'] else '') if upi['cpanel'] else ''} · Refer: {c.execute("SELECT COUNT(*) n FROM users WHERE referred_by=?", (usr["id"],)).fetchone()["n"]} জন · আয় {money(usr["refer_earned"])}</div>
+                {'· Storage ' + fmt_bytes(cpanel_used(c, usr['id'])) + (' / ' + str(upi['storage_mb']) + ' MB' if upi['storage_mb'] else '') if upi['cpanel'] else ''} · Bot Hosting: <b>{'চালু (' + str(bot_count(c, usr['id'])) + '/' + ('Unlimited' if not upi['bot_limit'] else str(upi['bot_limit'])) + ')' if upi['bot'] else 'Lock'}</b> · Refer: {c.execute("SELECT COUNT(*) n FROM users WHERE referred_by=?", (usr["id"],)).fetchone()["n"]} জন · আয় {money(usr["refer_earned"])}</div>
                 <form method=post action=/admin/give-plan class=row><input type=hidden name=user_id value={usr['id']}>
                 <select name=plan_id style="width:auto;flex:1;min-width:170px">{plan_opts}</select>
                 <button class=btng>{icon("crown",16)}Plan দাও (free)</button></form>
@@ -1619,6 +2370,37 @@ class H(BaseHTTPRequestHandler):
             <div class=stat><div class="ic i4">{icon("archive",18)}</div><b>{fmt_bytes(tot['t'])}</b><span>মোট storage ব্যবহার</span></div>
             <div class=stat><div class="ic i1">{icon("crown",18)}</div><b>{tot['cp']}</b><span>cPanel plan member</span></div></div>
             {rows or '<div class=card>এখনো cPanel সাইট নেই</div>'}"""
+        if tab == "bots":
+            rows = ""
+            for pr in c.execute("""SELECT bp.*,u.email,u.name uname,u.telegram_id utg FROM bot_projects bp
+                                   JOIN users u ON u.id=bp.user_id ORDER BY bp.created DESC""").fetchall():
+                st = bot_live_status(pr)
+                nf = c.execute("SELECT COUNT(*) n,COALESCE(SUM(size),0) t FROM bot_files WHERE project_id=?",
+                               (pr["id"],)).fetchone()
+                rows += f"""<div class=card><div class=row><b>{esc(pr['name'])}</b>
+                <span class="badge {'on' if st=='running' else ('off' if st=='error' else 'pend')}">{'চলছে' if st=='running' else ('Error' if st=='error' else 'বন্ধ')}</span>
+                <span class=small>{esc(pr['entry'] or 'main.py')} · {nf['n']} ফাইল · {fmt_bytes(nf['t'])} · restart {pr['restarts']}</span></div>
+                <div class=small>{esc(pr['uname'] or pr['email'])} · TG {esc(pr['utg'] or '-')} · {fmt_date(pr['created'])}
+                {('· ' + esc(pr['last_error'])) if pr['last_error'] else ''}</div>
+                <div class=row><form class=inline method=post action=/admin/bot-toggle/{pr['id']}><button class="{'btnr' if st=='running' else 'btn3'}">{'Stop' if st=='running' else 'Start'}</button></form>
+                <form class=inline method=post action=/admin/bot-delete/{pr['id']} onsubmit="return confirm('Bot + sob file delete hobe?')"><button class=btnr>Delete</button></form></div></div>"""
+            with _bot_lock:
+                running_n = sum(1 for e in _bot_procs.values() if e["proc"].poll() is None)
+            tot = c.execute("""SELECT (SELECT COUNT(*) FROM bot_projects) n,
+                (SELECT COUNT(*) FROM users WHERE plan_bot=1 AND (plan_until=0 OR plan_until>?)) bp""",
+                (int(time.time()),)).fetchone()
+            return f"""<h2>Bot Hosting (Python Bot)</h2><div class=grid>
+            <div class=stat><div class="ic i5">{icon("bot",18)}</div><b>{tot['n']}</b><span>মোট Bot</span></div>
+            <div class=stat><div class="ic i3">{icon("bolt",18)}</div><b>{running_n}</b><span>এখন চলছে</span></div>
+            <div class=stat><div class="ic i1">{icon("crown",18)}</div><b>{tot['bp']}</b><span>Bot Hosting plan member</span></div></div>
+            <div class=card><form method=post action=/admin/bot-settings>
+            <div class=switch><label>Bot Hosting ON (বন্ধ করলে member bot auto বন্ধ হবে, তোমার bot চলবে)</label>
+            <input type=checkbox name=bot_hosting_on {'checked' if setting(c,'bot_hosting_on')=='1' else ''}></div>
+            <button class=bigbtn>Save</button></form>
+            <p class=small>কোন plan-এ Bot Hosting থাকবে আর কয়টা bot, সেটা <b>Plans</b> page থেকে set করো।
+            Member-এর Python code server-এ আলাদা uid + resource limit-এ চলে, panel-এর secret পায় না।
+            এটা full VM sandbox না — সন্দেহজনক bot এখান থেকে Stop/Delete করো।</p></div>
+            {rows or '<div class=card>এখনো কোনো bot নেই</div>'}"""
         if tab == "deposits":
             rows = ""
             for d in c.execute("SELECT d.*,u.email,u.name uname,u.telegram_id utg FROM deposits d JOIN users u ON u.id=d.user_id ORDER BY d.id DESC LIMIT 100").fetchall():
@@ -1658,6 +2440,7 @@ class H(BaseHTTPRequestHandler):
                 rows += f"""<div class=card><div class=row><b>{esc(pl['name'])}</b>
                 <span class="badge {'on' if pl['enabled'] else 'off'}">{'ON' if pl['enabled'] else 'OFF'}</span>
                 <span class="badge {'on' if pl['cpanel'] else 'off'}">cPanel {'আছে' if pl['cpanel'] else 'নেই'}</span>
+                <span class="badge {'on' if pl['bot'] else 'off'}">Bot Hosting {'আছে' if pl['bot'] else 'নেই'}</span>
                 <span class=small>বিক্রি {sold}টা</span></div>
                 <form method=post action=/admin/plan-save><input type=hidden name=plan_id value={pl['id']}>
                 <label>Plan name</label><input name=name value="{esc(pl['name'])}" required>
@@ -1668,9 +2451,13 @@ class H(BaseHTTPRequestHandler):
                 <div style="flex:1;min-width:130px"><label>Site limit (0 = Unlimited)</label>
                 <input name=site_limit type=number value="{esc(pl['site_limit'])}" required></div>
                 <div style="flex:1;min-width:130px"><label>cPanel Storage MB (0 = Unlimited)</label>
-                <input name=storage_mb type=number value="{esc(pl['storage_mb'] or 0)}"></div></div>
+                <input name=storage_mb type=number value="{esc(pl['storage_mb'] or 0)}"></div>
+                <div style="flex:1;min-width:130px"><label>Bot limit (0 = Unlimited)</label>
+                <input name=bot_limit type=number value="{esc(pl['bot_limit'] or 0)}"></div></div>
                 <div class=switch><label>cPanel থাকবে (বড় সাইট + File Manager)</label>
                 <input type=checkbox name=cpanel {'checked' if pl['cpanel'] else ''}></div>
+                <div class=switch><label>Bot Hosting থাকবে (Python bot চালু)</label>
+                <input type=checkbox name=bot {'checked' if pl['bot'] else ''}></div>
                 <div class=switch><label>Plan ON (member দেখবে)</label>
                 <input type=checkbox name=enabled {'checked' if pl['enabled'] else ''}></div>
                 <button>{icon("check",16)}Save</button>
@@ -1687,12 +2474,16 @@ class H(BaseHTTPRequestHandler):
             <div style="flex:1;min-width:130px"><label>Site limit (0 = Unlimited)</label>
             <input name=site_limit type=number required placeholder="5"></div>
             <div style="flex:1;min-width:130px"><label>cPanel Storage MB (0 = Unlimited)</label>
-            <input name=storage_mb type=number placeholder="50"></div></div>
+            <input name=storage_mb type=number placeholder="50"></div>
+            <div style="flex:1;min-width:130px"><label>Bot limit (0 = Unlimited)</label>
+            <input name=bot_limit type=number placeholder="1"></div></div>
             <div class=switch><label>cPanel থাকবে (বড় সাইট + File Manager)</label>
             <input type=checkbox name=cpanel></div>
+            <div class=switch><label>Bot Hosting থাকবে (Python bot চালু)</label>
+            <input type=checkbox name=bot></div>
             <div class=switch><label>Plan ON (member দেখবে)</label><input type=checkbox name=enabled checked></div>
             <button class=bigbtn>{icon("plus",17)} Plan তৈরি করো</button></form>
-            <p class=small>Member ব্যালেন্স দিয়ে plan কিনবে, তারপর hosting করতে পারবে। <b>cPanel ON</b> থাকলে ওই plan-এ cPanel (File Manager + বড় সাইট) খুলবে, OFF থাকলে cPanel Lock দেখাবে। মেয়াদ থাকা অবস্থায় আবার কিনলে দিন যোগ হবে।</p></div>
+            <p class=small>Member ব্যালেন্স দিয়ে plan কিনবে, তারপর hosting করতে পারবে। <b>cPanel ON</b> থাকলে cPanel খুলবে, <b>Bot Hosting ON</b> থাকলে Python bot hosting খুলবে (Bot limit অনুযায়ী), OFF থাকলে Lock দেখাবে। মেয়াদ থাকা অবস্থায় আবার কিনলে দিন যোগ হবে।</p></div>
             {rows or '<div class=card>Plan নেই</div>'}"""
         if tab == "plan-sales":
             rows = ""
@@ -1764,7 +2555,7 @@ class H(BaseHTTPRequestHandler):
             <p>Bot token: <b>{'সেট আছে' if BOT_TOKEN else 'সেট নেই — Railway env BOT_TOKEN দাও'}</b><br>
             Public URL: <b>{esc(PUBLIC_URL) or 'সেট নেই — Railway env PUBLIC_URL দাও'}</b><br>
             Admin Telegram ID: <b>{esc(ADMIN_TG_ID)}</b></p>
-            <p class=small>Command: /start /app /create /sites /plan /cpanel /refer /deposit /balance /admin — প্রতিটা command নতুন page খুলবে।
+            <p class=small>Command: /start /app /create /sites /plan /cpanel /bothosting /refer /deposit /balance /admin — প্রতিটা command নতুন page খুলবে।
             Admin Panel শুধু Admin Telegram ID থেকে খুলবে।<br>
             Manual deposit এলে এই বটে তোমার কাছে message আসবে Approve/Reject বাটনসহ।<br>
             Force Join-এর জন্য বটকে channel-এর Admin করতে হবে (Force Join page-এ Test আছে)।</p></div>"""
@@ -1793,12 +2584,14 @@ class H(BaseHTTPRequestHandler):
         <div class=switch><label>Manual Deposit</label><input type=checkbox name=manual_on {'checked' if setting(c,'manual_on')=='1' else ''}></div>
         <div class=switch><label>Refer system</label><input type=checkbox name=refer_on {'checked' if setting(c,'refer_on')=='1' else ''}></div>
         <div class=switch><label>Force Join Channel</label><input type=checkbox name=force_join_on {'checked' if setting(c,'force_join_on')=='1' else ''}></div>
+        <div class=switch><label>Bot Hosting (Python Bot)</label><input type=checkbox name=bot_hosting_on {'checked' if setting(c,'bot_hosting_on')=='1' else ''}></div>
         <div class=switch><label>Maintenance (member কাজ বন্ধ)</label><input type=checkbox name=maintenance {'checked' if setting(c,'maintenance')=='1' else ''}></div>
         <button class=bigbtn>Save</button></form></div>
         <div class=shortcuts>
         <a href="/admin?tab=users"><i class=i1>{icon("users",19)}</i>Users</a>
         <a href="/admin?tab=sites"><i class=i2>{icon("globe",19)}</i>সব Sites</a>
         <a href="/admin?tab=cpanel"><i class=i3>{icon("server",19)}</i>cPanel Sites</a>
+        <a href="/admin?tab=bots"><i class=i5>{icon("bot",19)}</i>Bot Hosting</a>
         <a href="/admin?tab=plans"><i class=i1>{icon("crown",19)}</i>Plans</a>
         <a href="/admin?tab=plan-sales"><i class=i4>{icon("sales",19)}</i>Plan Sales</a>
         <a href="/admin?tab=refer"><i class=i5>{icon("gift",19)}</i>Refer Setting</a>
@@ -1844,7 +2637,7 @@ class H(BaseHTTPRequestHandler):
         if raw == b"__TOO_BIG__": return self.send_html("413 — file onek boro", 413)
         if p not in ("/quickpay/callback", "/api/tg-login", "/api/site-load"):
             if not self.rate_ok("post", 300): return self.send_html("429", 429)
-            if p == "/hosting/create" or re.match(r"^/cpanel/[A-Za-z0-9]+/upload$", p):
+            if p in ("/hosting/create", "/bot/create") or re.match(r"^/(cpanel|bot)/[A-Za-z0-9]+/upload$", p):
                 if not u or not hmac.compare_digest(self.headers.get("X-CSRF", ""), csrf_token()):
                     return self.send_json({"ok": False, "msg": "আবার panel খুলে চেষ্টা করো"}, 403)
             else:
@@ -2034,6 +2827,153 @@ class H(BaseHTTPRequestHandler):
             c.commit(); c.close()
             return self.send_json({"ok": True, "files": len(items),
                                    "link": (PUBLIC_URL or "") + f"/h/{pid_h}/"})
+        # ----- Bot Hosting POST -----
+        if p == "/bot/create" or re.match(r"^/bot/[A-Za-z0-9]+/(upload|start|stop|restart|delete|env|save-file|delete-file)$", p):
+            if maint:
+                if p == "/bot/create" or p.endswith("/upload"):
+                    c.close(); return self.send_json({"ok": False, "msg": "Maintenance চলছে, পরে চেষ্টা করো"}, 503)
+                return self.redirect("/bot?err=" + quote("Maintenance চলছে"))
+            if not bot_access(c, u):
+                c.close()
+                if p == "/bot/create" or p.endswith("/upload"):
+                    return self.send_json({"ok": False, "msg": "Bot Hosting Lock — Bot Hosting-ওয়ালা plan কিনো"}, 403)
+                return self.redirect("/bot?err=" + quote("Bot Hosting Lock — Bot Hosting-ওয়ালা plan কিনো"))
+            if p == "/bot/create":
+                if not self.rate_ok("botcreate", 20):
+                    c.close(); return self.send_json({"ok": False, "msg": "একটু পরে আবার চেষ্টা করো"}, 429)
+                limit_b = bot_limit(c, u)
+                if limit_b and bot_count(c, u["id"]) >= limit_b:
+                    c.close(); return self.send_json({"ok": False,
+                        "msg": f"তোমার plan-এ {limit_b}টা bot-এর limit শেষ, বড় plan কিনো"}, 403)
+                try: payload = json.loads(raw.decode())
+                except Exception:
+                    c.close(); return self.send_json({"ok": False, "msg": "ফাইল পড়া যায়নি"}, 400)
+                name_b = re.sub(r"[<>]", "", str(payload.get("name", "My Bot")))[:80].strip() or "My Bot"
+                tok_b = str(payload.get("bot_token", "") or "").strip()
+                if tok_b and not valid_bot_token(tok_b):
+                    c.close(); return self.send_json({"ok": False,
+                        "msg": "BOT_TOKEN ঠিক নেই — BotFather থেকে পুরো token কপি করো"}, 400)
+                env_b, env_err = parse_env_text(payload.get("env", ""))
+                if env_err:
+                    c.close(); return self.send_json({"ok": False, "msg": env_err}, 400)
+                if tok_b: env_b["BOT_TOKEN"] = tok_b
+                items, up_err = parse_bot_upload(payload)
+                if up_err:
+                    c.close(); return self.send_json({"ok": False, "msg": up_err}, 400)
+                while True:
+                    pid_b = gen_site_id(c)
+                    if not c.execute("SELECT id FROM bot_projects WHERE id=?", (pid_b,)).fetchone() and \
+                       not c.execute("SELECT id FROM cpanel_projects WHERE id=?", (pid_b,)).fetchone(): break
+                now_b = int(time.time())
+                entry_b = bot_entry_detect(list(items))
+                c.execute("""INSERT INTO bot_projects(id,user_id,name,entry,env,desired,created,updated)
+                             VALUES(?,?,?,?,?,?,?,?)""",
+                          (pid_b, u["id"], name_b, entry_b, bot_env_save(c, env_b),
+                           1 if payload.get("start", True) else 0, now_b, now_b))
+                for fp, data in items.items():
+                    c.execute("""INSERT INTO bot_files(project_id,user_id,path,content,size,updated)
+                                 VALUES(?,?,?,?,?,?)""", (pid_b, u["id"], fp, data, len(data), now_b))
+                c.commit(); c.close()
+                if payload.get("start", True):
+                    ok_b, msg_b = bot_start(pid_b, manual=True)
+                    return self.send_json({"ok": True, "id": pid_b,
+                        "msg": "Bot তৈরি হয়ে চালু হয়েছে!" if ok_b else f"Bot তৈরি হয়েছে, কিন্তু start হয়নি: {msg_b}"})
+                return self.send_json({"ok": True, "id": pid_b, "msg": "Bot তৈরি হয়েছে — Start দিলে চলবে"})
+            pid_b = p.split("/")[2]; act_b = p.rsplit("/", 1)[1]
+            pr_b = c.execute("SELECT * FROM bot_projects WHERE id=? AND user_id=?", (pid_b, u["id"])).fetchone()
+            if not pr_b:
+                if act_b == "upload":
+                    c.close(); return self.send_json({"ok": False, "msg": "Bot পাওয়া যায়নি"}, 404)
+                c.close(); return self.redirect("/bot?err=" + quote("Bot পাওয়া যায়নি"))
+            if act_b == "upload":
+                if not self.rate_ok("botup", 30):
+                    c.close(); return self.send_json({"ok": False, "msg": "একটু পরে আবার চেষ্টা করো"}, 429)
+                try: payload = json.loads(raw.decode())
+                except Exception:
+                    c.close(); return self.send_json({"ok": False, "msg": "ফাইল পড়া যায়নি"}, 400)
+                items, up_err = parse_bot_upload(payload)
+                if up_err:
+                    c.close(); return self.send_json({"ok": False, "msg": up_err}, 400)
+                was_running = bot_live_status(pr_b) == "running" or bool(pr_b["desired"])
+                c.close(); bot_stop(pid_b, keep_desired=was_running)
+                c = db(); now_b = int(time.time())
+                c.execute("DELETE FROM bot_files WHERE project_id=?", (pid_b,))
+                for fp, data in items.items():
+                    c.execute("""INSERT INTO bot_files(project_id,user_id,path,content,size,updated)
+                                 VALUES(?,?,?,?,?,?)""", (pid_b, u["id"], fp, data, len(data), now_b))
+                entry_b = pr_b["entry"] if pr_b["entry"] in items else bot_entry_detect(list(items))
+                c.execute("UPDATE bot_projects SET entry=?,updated=? WHERE id=?", (entry_b, now_b, pid_b))
+                c.commit(); c.close()
+                if was_running:
+                    ok_b, msg_b = bot_start(pid_b, manual=True)
+                    return self.send_json({"ok": True,
+                        "msg": "ফাইল update হয়ে bot restart হয়েছে!" if ok_b else f"ফাইল update হয়েছে, start হয়নি: {msg_b}"})
+                return self.send_json({"ok": True, "msg": "ফাইল update হয়েছে — Start দিলে চলবে"})
+            if act_b == "delete":
+                c.close(); bot_delete(pid_b)
+                return self.redirect("/bot?msg=" + quote("Bot delete হয়েছে"))
+            if act_b in ("start", "stop", "restart"):
+                c.close()
+                if act_b == "start": ok_b, msg_b = bot_start(pid_b, manual=True)
+                elif act_b == "stop": ok_b, msg_b = bot_stop(pid_b)
+                else:
+                    bot_stop(pid_b, keep_desired=True); ok_b, msg_b = bot_start(pid_b, manual=True)
+                    msg_b = "Bot restart হয়েছে" if ok_b else msg_b
+                return self.redirect(f"/bot/{pid_b}?" + ("msg=" if ok_b else "err=") + quote(msg_b))
+            if act_b == "env":
+                env_cur = bot_env_load(c, pr_b)
+                tok_b = str(f.get("bot_token", "") or "").strip()
+                if tok_b and not valid_bot_token(tok_b):
+                    c.close(); return self.redirect(f"/bot/{pid_b}?err=" + quote("BOT_TOKEN ঠিক নেই — BotFather থেকে পুরো token কপি করো"))
+                if str(f.get("env", "") or "").strip():
+                    env_new, env_err = parse_env_text(f.get("env", ""))
+                    if env_err:
+                        c.close(); return self.redirect(f"/bot/{pid_b}?err=" + quote(env_err))
+                    keep_tok = env_cur.get("BOT_TOKEN", "")
+                    env_cur = env_new
+                    if keep_tok and "BOT_TOKEN" not in env_cur: env_cur["BOT_TOKEN"] = keep_tok
+                if tok_b: env_cur["BOT_TOKEN"] = tok_b
+                entry_b = clean_rel_path(f.get("entry", "")) or pr_b["entry"]
+                if not c.execute("SELECT id FROM bot_files WHERE project_id=? AND path=?",
+                                 (pid_b, entry_b)).fetchone():
+                    entry_b = pr_b["entry"]
+                was_running = bot_live_status(pr_b) == "running" or bool(pr_b["desired"])
+                c.execute("UPDATE bot_projects SET env=?,entry=?,updated=? WHERE id=?",
+                          (bot_env_save(c, env_cur), entry_b, int(time.time()), pid_b))
+                c.commit(); c.close()
+                if was_running:
+                    bot_stop(pid_b, keep_desired=True); ok_b, msg_b = bot_start(pid_b, manual=True)
+                    return self.redirect(f"/bot/{pid_b}?" + ("msg=" if ok_b else "err=") +
+                                         quote("Save হয়ে bot restart হয়েছে" if ok_b else msg_b))
+                return self.redirect(f"/bot/{pid_b}?msg=" + quote("Save হয়েছে — Start দিলে চলবে"))
+            if act_b == "save-file":
+                path_b = clean_rel_path(f.get("path", ""))
+                r_b = c.execute("SELECT * FROM bot_files WHERE project_id=? AND path=?",
+                                (pid_b, path_b or "")).fetchone() if path_b else None
+                if not r_b:
+                    c.close(); return self.redirect(f"/bot/{pid_b}?err=" + quote("ফাইল পাওয়া যায়নি"))
+                data_b = f.get("content", "").encode()
+                if len(data_b) > 1024 * 1024:
+                    c.close(); return self.redirect(f"/bot/{pid_b}?err=" + quote("Edit ফাইল 1 MB-এর বেশি হবে না"))
+                was_running = bot_live_status(pr_b) == "running" or bool(pr_b["desired"])
+                c.execute("UPDATE bot_files SET content=?,size=?,updated=? WHERE id=?",
+                          (data_b, len(data_b), int(time.time()), r_b["id"]))
+                c.commit(); c.close()
+                if was_running:
+                    bot_stop(pid_b, keep_desired=True); ok_b, msg_b = bot_start(pid_b, manual=True)
+                    return self.redirect(f"/bot/{pid_b}?" + ("msg=" if ok_b else "err=") +
+                                         quote("Save হয়ে bot restart হয়েছে" if ok_b else msg_b))
+                return self.redirect(f"/bot/{pid_b}?msg=" + quote("Save হয়েছে"))
+            if act_b == "delete-file":
+                path_b = clean_rel_path(f.get("path", ""))
+                if not path_b:
+                    c.close(); return self.redirect(f"/bot/{pid_b}?err=" + quote("ভুল ফাইল"))
+                was_running = bot_live_status(pr_b) == "running" or bool(pr_b["desired"])
+                c.execute("DELETE FROM bot_files WHERE project_id=? AND path=?", (pid_b, path_b))
+                c.commit(); c.close()
+                if was_running:
+                    bot_stop(pid_b, keep_desired=True); bot_start(pid_b, manual=True)
+                return self.redirect(f"/bot/{pid_b}?msg=" + quote("ফাইল delete হয়েছে"))
         # ----- cPanel POST (file manager) -----
         if p == "/cpanel/create" or re.match(r"^/cpanel/[A-Za-z0-9]+/(upload|new-file|new-folder|save|rename|delete-file|toggle|delete)$", p):
             if maint: return self.redirect("/cpanel?err=" + quote("Maintenance চলছে, পরে চেষ্টা করো"))
@@ -2237,18 +3177,21 @@ class H(BaseHTTPRequestHandler):
             base = max(now, u["plan_until"] or 0) if plan_info(c, u)["active"] and u["plan_until"] else now
             until = 0 if not pl["days"] else base + int(pl["days"]) * 86400
             c.execute("""UPDATE users SET plan_id=?,plan_name=?,plan_until=?,plan_sites=?,
-                         plan_cpanel=?,plan_storage_mb=? WHERE id=?""",
+                         plan_cpanel=?,plan_storage_mb=?,plan_bot=?,plan_bot_limit=? WHERE id=?""",
                       (pl["id"], pl["name"], until, pl["site_limit"],
-                       int(pl["cpanel"] or 0), int(pl["storage_mb"] or 0), u["id"]))
-            c.execute("""INSERT INTO plan_sales(user_id,plan_id,plan_name,price,days,site_limit,cpanel,storage_mb,created)
-                         VALUES(?,?,?,?,?,?,?,?,?)""",
+                       int(pl["cpanel"] or 0), int(pl["storage_mb"] or 0),
+                       int(pl["bot"] or 0), int(pl["bot_limit"] or 0), u["id"]))
+            c.execute("""INSERT INTO plan_sales(user_id,plan_id,plan_name,price,days,site_limit,cpanel,storage_mb,bot,bot_limit,created)
+                         VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
                       (u["id"], pl["id"], pl["name"], price, pl["days"], pl["site_limit"],
-                       int(pl["cpanel"] or 0), int(pl["storage_mb"] or 0), now))
+                       int(pl["cpanel"] or 0), int(pl["storage_mb"] or 0),
+                       int(pl["bot"] or 0), int(pl["bot_limit"] or 0), now))
             ref_tg, ref_amt = refer_reward(c, u, price)
             c.commit(); c.close()
             if ref_tg and ref_amt:
                 tg_notify(ref_tg, f"<b>Refer আয় হয়েছে!</b>\nতোমার refer করা member plan কিনেছে।\n{money(ref_amt)} তোমার ব্যালেন্সে যোগ হয়েছে।")
-            return self.redirect("/plan?msg=" + quote(f"{pl['name']} plan চালু হয়েছে" + (" — cPanel খুলেছে!" if pl["cpanel"] else ", এখন hosting করতে পারবে")))
+            extra = (" — cPanel খুলেছে!" if pl["cpanel"] else "") + (" Bot Hosting খুলেছে!" if pl["bot"] else "")
+            return self.redirect("/plan?msg=" + quote(f"{pl['name']} plan চালু হয়েছে" + (extra or ", এখন hosting করতে পারবে")))
         if p in ("/deposit/manual", "/deposit/auto"):
             if not self.rate_ok("deposit", 15): return self.redirect("/deposit?err=" + quote("একটু পরে আবার চেষ্টা করো"))
             if maint: return self.redirect("/deposit?err=" + quote("Maintenance চলছে"))
@@ -2307,7 +3250,7 @@ class H(BaseHTTPRequestHandler):
                 else: c.execute("UPDATE users SET balance=? WHERE id=?", (max(0, amt), uid))
                 c.commit(); c.close(); return self.redirect("/admin?tab=users&msg=" + quote("Balance update হয়েছে"))
             if p == "/admin/quick":
-                for k in ("auto_on", "manual_on", "maintenance", "refer_on", "force_join_on"):
+                for k in ("auto_on", "manual_on", "maintenance", "refer_on", "force_join_on", "bot_hosting_on"):
                     set_setting(c, k, "1" if f.get(k) else "0")
                 c.commit(); c.close(); return self.redirect("/admin?msg=" + quote("Save হয়েছে"))
             if p == "/admin/settings":
@@ -2322,18 +3265,20 @@ class H(BaseHTTPRequestHandler):
                     days = max(0, int(float(f.get("days", 0) or 0)))
                     slimit = max(0, int(float(f.get("site_limit", 0) or 0)))
                     storage = max(0, int(float(f.get("storage_mb", 0) or 0)))
+                    botlimit = max(0, int(float(f.get("bot_limit", 0) or 0)))
                 except Exception:
                     c.close(); return self.redirect("/admin?tab=plans&err=" + quote("Price/Days/Site limit সংখ্যায় দাও"))
                 enabled = 1 if f.get("enabled") else 0
                 cp_on = 1 if f.get("cpanel") else 0
+                bot_on = 1 if f.get("bot") else 0
                 if f.get("plan_id"):
                     c.execute("""UPDATE plans SET name=?,price=?,days=?,site_limit=?,enabled=?,
-                                 cpanel=?,storage_mb=? WHERE id=?""",
-                              (name, price, days, slimit, enabled, cp_on, storage, f["plan_id"]))
+                                 cpanel=?,storage_mb=?,bot=?,bot_limit=? WHERE id=?""",
+                              (name, price, days, slimit, enabled, cp_on, storage, bot_on, botlimit, f["plan_id"]))
                 else:
-                    c.execute("""INSERT INTO plans(name,price,days,site_limit,enabled,cpanel,storage_mb,created)
-                                 VALUES(?,?,?,?,?,?,?,?)""",
-                              (name, price, days, slimit, enabled, cp_on, storage, int(time.time())))
+                    c.execute("""INSERT INTO plans(name,price,days,site_limit,enabled,cpanel,storage_mb,bot,bot_limit,created)
+                                 VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                              (name, price, days, slimit, enabled, cp_on, storage, bot_on, botlimit, int(time.time())))
                 c.commit(); c.close()
                 return self.redirect("/admin?tab=plans&msg=" + quote("Plan Save হয়েছে"))
             if p == "/admin/give-plan":
@@ -2345,9 +3290,10 @@ class H(BaseHTTPRequestHandler):
                 base = max(now, usr["plan_until"] or 0) if plan_info(c, usr)["active"] and usr["plan_until"] else now
                 until = 0 if not pl["days"] else base + int(pl["days"]) * 86400
                 c.execute("""UPDATE users SET plan_id=?,plan_name=?,plan_until=?,plan_sites=?,
-                             plan_cpanel=?,plan_storage_mb=? WHERE id=?""",
+                             plan_cpanel=?,plan_storage_mb=?,plan_bot=?,plan_bot_limit=? WHERE id=?""",
                           (pl["id"], pl["name"], until, pl["site_limit"],
-                           int(pl["cpanel"] or 0), int(pl["storage_mb"] or 0), usr["id"]))
+                           int(pl["cpanel"] or 0), int(pl["storage_mb"] or 0),
+                           int(pl["bot"] or 0), int(pl["bot_limit"] or 0), usr["id"]))
                 c.commit(); c.close()
                 return self.redirect("/admin?tab=users&msg=" + quote(f"{pl['name']} plan দেওয়া হয়েছে"))
             if p == "/admin/refer-settings":
@@ -2418,11 +3364,34 @@ class H(BaseHTTPRequestHandler):
                     set_setting(c, "auto_on", "1" if f.get("auto_on") else "0")
                 c.commit(); c.close()
                 return self.redirect(f"/admin?tab={f.get('tab','auto-deposit')}&msg=" + quote("Save হয়েছে"))
-            m = re.match(r"^/admin/(ban|del-user|toggle-site|del-site|dep-approve|dep-reject|plan-delete|toggle-cpanel|del-cpanel)/(.+)$", p)
+            if p == "/admin/bot-settings":
+                set_setting(c, "bot_hosting_on", "1" if f.get("bot_hosting_on") else "0")
+                c.commit(); c.close()
+                return self.redirect("/admin?tab=bots&msg=" + quote("Save হয়েছে — বন্ধ থাকলে member bot auto বন্ধ হবে"))
+            m = re.match(r"^/admin/(ban|del-user|toggle-site|del-site|dep-approve|dep-reject|plan-delete|toggle-cpanel|del-cpanel|bot-toggle|bot-delete)/(.+)$", p)
             if m:
                 act, ident = m.groups()
-                if act == "ban": c.execute("UPDATE users SET banned=1-banned WHERE id=? AND (telegram_id IS NULL OR telegram_id!=?)", (ident, str(ADMIN_TG_ID)))
+                if act == "bot-toggle":
+                    pr_b = c.execute("SELECT * FROM bot_projects WHERE id=?", (ident,)).fetchone()
+                    c.close()
+                    if pr_b and bot_live_status(pr_b) == "running": bot_stop(ident)
+                    elif pr_b: bot_start(ident, manual=True)
+                    return self.redirect("/admin?tab=bots&msg=" + quote("হয়ে গেছে"))
+                elif act == "bot-delete":
+                    c.close(); bot_delete(ident)
+                    return self.redirect("/admin?tab=bots&msg=" + quote("Bot delete হয়েছে"))
+                elif act == "ban":
+                    c.execute("UPDATE users SET banned=1-banned WHERE id=? AND (telegram_id IS NULL OR telegram_id!=?)", (ident, str(ADMIN_TG_ID)))
+                    c.commit()
+                    usr_b = c.execute("SELECT banned FROM users WHERE id=?", (ident,)).fetchone()
+                    if usr_b and usr_b["banned"]:
+                        for bp in c.execute("SELECT id FROM bot_projects WHERE user_id=?", (ident,)).fetchall():
+                            bot_stop(bp["id"], keep_desired=True, reason="আইডি ব্যান")
+                    c.close(); return self.redirect("/admin?tab=users&msg=" + quote("হয়ে গেছে"))
                 elif act == "del-user":
+                    for bp in c.execute("SELECT id FROM bot_projects WHERE user_id=?", (ident,)).fetchall():
+                        bot_delete(bp["id"])
+                    c = db()
                     c.execute("DELETE FROM cpanel_files WHERE user_id=?", (ident,))
                     c.execute("DELETE FROM cpanel_projects WHERE user_id=?", (ident,))
                     c.execute("DELETE FROM sites WHERE user_id=?", (ident,))
@@ -2451,7 +3420,7 @@ class H(BaseHTTPRequestHandler):
                                 + (f"{money(d['amount'])} ব্যালেন্সে যোগ হয়েছে।" if act == "dep-approve"
                                    else "টাকা পাঠিয়ে থাকলে সঠিক TrxID দিয়ে আবার দাও / সাপোর্টে বলো।"))
                 c.commit(); c.close()
-                tab = {"ban": "users", "del-user": "users", "toggle-site": "sites", "del-site": "sites", "plan-delete": "plans", "toggle-cpanel": "cpanel", "del-cpanel": "cpanel"}.get(act, "deposits")
+                tab = {"ban": "users", "del-user": "users", "toggle-site": "sites", "del-site": "sites", "plan-delete": "plans", "toggle-cpanel": "cpanel", "del-cpanel": "cpanel", "bot-toggle": "bots", "bot-delete": "bots"}.get(act, "deposits")
                 return self.redirect(f"/admin?tab={tab}&msg=" + quote("হয়ে গেছে"))
         return self.send_html("404", 404)
 
@@ -2475,6 +3444,7 @@ def bot_loop():
             {"command": "start", "description": "🚀 শুরু করো"}, {"command": "app", "description": "🏠 Member Panel"},
             {"command": "create", "description": "🌐 All Coding Hosting"}, {"command": "sites", "description": "🌐 আমার সাইট"},
             {"command": "plan", "description": "👑 Plan কিনো"}, {"command": "cpanel", "description": "🖥️ cPanel বড় সাইট"},
+            {"command": "bothosting", "description": "🤖 Bot Hosting (Python Bot)"},
             {"command": "refer", "description": "🎁 Refer করে আয়"},
             {"command": "deposit", "description": "💰 ডিপোজিট"}, {"command": "balance", "description": "💳 ব্যালেন্স"},
             {"command": "admin", "description": "🛡️ Admin Panel"}]})
@@ -2482,6 +3452,7 @@ def bot_loop():
     pages = {"/start": ("/", "🏠 Member Panel খোলো"), "/app": ("/", "🏠 Member Panel খোলো"),
              "/create": ("/create", "🌐 All Coding Hosting"), "/sites": ("/sites", "🌐 আমার সাইট"),
              "/plan": ("/plan", "👑 Plan কিনো"), "/cpanel": ("/cpanel", "🖥️ cPanel খোলো"),
+             "/bothosting": ("/bot", "🤖 Bot Hosting খোলো"), "/bot": ("/bot", "🤖 Bot Hosting খোলো"),
              "/refer": ("/refer", "🎁 Refer Link দেখো"),
              "/deposit": ("/deposit", "💰 ডিপোজিট করো"), "/balance": ("/profile", "💳 ব্যালেন্স দেখো"),
              "/admin": ("/admin", "🛡️ Admin Panel খোলো")}
@@ -2565,7 +3536,8 @@ def bot_loop():
                            btn("💳 Manually Pay", "primary", web_app={"url": PUBLIC_URL + "/deposit?type=manual"})],
                           [btn("🎁 Refer আয়", "danger", web_app={"url": PUBLIC_URL + "/refer"}),
                            btn("👤 প্রোফাইল", "primary", web_app={"url": PUBLIC_URL + "/profile"})],
-                          [btn("🖥️ cPanel — বড় সাইট", "primary", web_app={"url": PUBLIC_URL + "/cpanel"})]]
+                          [btn("🖥️ cPanel — বড় সাইট", "primary", web_app={"url": PUBLIC_URL + "/cpanel"}),
+                           btn("🤖 Bot Hosting", "danger", web_app={"url": PUBLIC_URL + "/bot"})]]
                     if str((m.get("from") or {}).get("id")) == str(ADMIN_TG_ID):
                         kb.append([btn("🛡️ Admin Panel", "danger", web_app={"url": PUBLIC_URL + "/admin"})])
                 nm = esc(((frm.get("first_name", "") + " " + frm.get("last_name", "")).strip()) or "Member")
@@ -2584,5 +3556,6 @@ def bot_loop():
 if __name__ == "__main__":
     c = db(); migrate_legacy_admin(c); c.close()
     threading.Thread(target=bot_loop, daemon=True).start()
+    threading.Thread(target=bot_monitor, daemon=True).start()
     print(f"HTML Hosting on {PORT}, data {DATA}, bot {'on' if BOT_TOKEN else 'off'}")
     ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()

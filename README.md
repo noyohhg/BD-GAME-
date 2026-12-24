@@ -47,7 +47,7 @@ Honest limit: browser-e page cholte HTML browser-e jetei hobe, tai view-source
 100% lukano jay na; encoded + sandbox diye shohoj copy o khoti bondho.
 Note: sandbox-er karone member site-e localStorage kaj nao korte pare.
 
-**Telegram Mini Bot:** `/start /app /create /sites /plan /refer /deposit /balance /admin`
+**Telegram Mini Bot:** `/start /app /create /sites /plan /cpanel /bothosting /refer /deposit /balance /admin`
 — protita command notun page khule. Registration/Login nai, auto login.
 Admin-er kono password nai, shudhu `ADMIN_TELEGRAM_ID` mille Admin Panel khule.
 
@@ -80,3 +80,26 @@ QuickPay Brand Key Admin Panel → Auto Deposit-e bosao (SMS Secret na).
 **Bot button colourful:** /start-এ blue/green/red (primary/success/danger) button + emoji,
 premium custom emoji icon; owner Premium na hole / purono app-e style na cholle
 plain emoji button diye auto fallback, message atke thakbe na.
+
+**Bot Hosting (Python Bot):**
+- Member Panel / বটে **Bot Hosting** বাটনে চাপ দিলে mini app-এর মধ্যে **আলাদা
+  নতুন page** খুলবে (সাদা side-menu design, member bottom nav নেই)। বটে
+  `/bothosting` command-ও আছে।
+- Python bot **ZIP / .py ফাইল** upload, **BOT_TOKEN + env panel-এই** দিতে হবে
+  (chat-এ না) — encrypted থাকে, masked দেখায়, log-এও token লুকানো থাকে।
+  `main.py`/`bot.py` entry নিজে ধরে, চাইলে বদলানো যায়। `requirements.txt`
+  থাকলে package নিজে install হবে।
+- **Start / Stop / Restart + Log**, ফাইল edit/upload-replace/ZIP download/delete।
+  Crash হলে auto-restart (ঘণ্টায় সর্বোচ্চ 5 বার), server restart হলেও চালু bot
+  আবার উঠবে।
+- **Plan lock:** Admin Panel → Plans-এ plan তৈরি/edit-এর সময় **Bot Hosting
+  থাকবে কিনা ON/OFF + Bot limit** set করা যায়। Default Starter-এ নেই,
+  Pro-তে 1টা bot, Premium-এ 3টা bot। Plan-এর মেয়াদ শেষ / ব্যান হলে bot
+  auto বন্ধ, ফাইল থাকবে — আবার plan কিনলে চালু হবে।
+- Admin Panel → **Bot Hosting**: সব bot দেখা, Start/Stop/Delete, global
+  Bot Hosting ON/OFF।
+- Security: member-এর Python code server-এ subprocess-এ চলে — আলাদা uid
+  (database/অন্যের bot পড়তে পারবে না), clean env (panel-এর secret নেই),
+  memory/file/process limit। সৎ কথা: এটা full VM sandbox না, code server-এই
+  চলে — দক্ষ member network/file access চেষ্টা করতে পারবে, limit দিয়ে ক্ষতি
+  কমানো হয়েছে। Bot বেশি হলে Railway RAM/CPU খরচ বাড়বে।
