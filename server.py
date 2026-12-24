@@ -95,6 +95,24 @@ def gen_ref_code(c):
         code = secrets.token_hex(4).upper()
         if not c.execute("SELECT id FROM users WHERE ref_code=?", (code,)).fetchone(): return code
 
+def gen_site_id(c):
+    """Notun site-er chhoto link ID, jemon abc123 (6 okkhor).
+    Purono lomba ID (jemon d3bfb91c76ab) database-e jemon ache temon-i
+    thakbe, tai purono link-o ager motoi cholbe."""
+    letters = "abcdefghijklmnopqrstuvwxyz"
+    digits = "0123456789"
+    alphabet = letters + digits
+    length = 6
+    while True:
+        for _ in range(100):
+            sid = "".join(secrets.choice(alphabet) for _ in range(length))
+            # abc123-er moto ontoto ekta letter + ekta digit thakbe
+            if not (any(ch in letters for ch in sid) and any(ch in digits for ch in sid)):
+                continue
+            if not c.execute("SELECT id FROM sites WHERE id=?", (sid,)).fetchone():
+                return sid
+        length += 1  # onek site hoye gele collision erate ek okkhor barbe
+
 def ensure_tg_user(c, tg_id, name="", ref_code="", photo_url="", username=""):
     """Mini bot / tg-login theke user banay. Notun user hole refer boshe (self-refer na)."""
     tg_id = str(tg_id)
@@ -1291,8 +1309,7 @@ document.open();document.write(_h);document.close();
                 n = c.execute("SELECT COUNT(*) n FROM sites WHERE user_id=?", (u["id"],)).fetchone()["n"]
                 if pi["sites"] and n >= pi["sites"]:
                     c.close(); return self.redirect("/plan?err=" + quote(f"তোমার plan-এ {pi['sites']}টা সাইটের limit শেষ, বড় plan কিনো"))
-            sid = secrets.token_hex(6)
-            while c.execute("SELECT id FROM sites WHERE id=?", (sid,)).fetchone(): sid = secrets.token_hex(6)
+            sid = gen_site_id(c)
             c.execute("INSERT INTO sites(id,user_id,name,html,created) VALUES(?,?,?,?,?)", (sid, u["id"], name, html_code, int(time.time())))
             c.commit(); c.close()
             return self.redirect("/sites?msg=" + quote(f"লিংক তৈরি: /s/{sid}"))
