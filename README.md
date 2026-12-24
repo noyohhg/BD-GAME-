@@ -52,3 +52,18 @@ Admin-er kono password nai, shudhu `ADMIN_TELEGRAM_ID` mille Admin Panel khule.
 - Volume `/data` lagao, jate database na hare.
 
 QuickPay Brand Key Admin Panel → Auto Deposit-e bosao (SMS Secret na).
+
+**cPanel (বড় সাইট hosting):**
+- Admin Panel → Plans: plan তৈরি/edit-এর সময় **cPanel থাকবে কিনা** ON/OFF আর
+  **cPanel Storage MB** (0 = Unlimited) set করা যায়। Default Starter-এ cPanel নেই,
+  Pro-তে 50 MB, Premium-এ 500 MB।
+- Member-এর active plan-এ cPanel না থাকলে /cpanel-এ **Lock page** দেখাবে,
+  cPanel-ওয়ালা plan কিনলেই খুলবে। Plan-এর মেয়াদ শেষ হলে সাইটও বন্ধ থাকবে,
+  ফাইল delete হবে না।
+- File Manager: ফাইল/folder/ZIP upload, নতুন ফাইল/folder, edit, rename,
+  delete, download, পুরো সাইট ZIP download। এক ফাইল সর্বোচ্চ 10 MB, ZIP 12 MB।
+- বড় সাইটের লিংক `/h/<id>/` — index.html, style.css, script.js, ছবি, folder,
+  অন্য page (about.html) সব সত্যি সত্যি চলবে। HTML page loader দিয়ে আসে,
+  view-source-এ আসল HTML coding থাকে না; CSS/JS/ছবি ফাইল সরাসরি যায়।
+- Static hosting: HTML/CSS/JS/ছবি/font/media চলবে, PHP/server code চলবে না।
+- বটে `/cpanel` command আর /start-এ cPanel বাটন আছে।
