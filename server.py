@@ -102,7 +102,9 @@ def db():
                      ("refer_earned", "REAL DEFAULT 0"),
                      ("photo_url", "TEXT DEFAULT ''"), ("username", "TEXT DEFAULT ''"),
                      ("plan_cpanel", "INT DEFAULT 0"), ("plan_storage_mb", "INT DEFAULT 0"),
-                     ("plan_bot", "INT DEFAULT 0"), ("plan_bot_limit", "INT DEFAULT 0")]:
+                     ("plan_bot", "INT DEFAULT 0"), ("plan_bot_limit", "INT DEFAULT 0"),
+                     ("theme_mode", "TEXT DEFAULT 'white'"), ("theme_color", "TEXT DEFAULT 'blue'"),
+                     ("theme_effect", "TEXT DEFAULT 'none'")]:
         if col not in cols: c.execute(f"ALTER TABLE users ADD COLUMN {col} {typ}")
     c.execute("""CREATE TABLE IF NOT EXISTS channels(id INTEGER PRIMARY KEY,name TEXT,link TEXT,
         chat_id TEXT,enabled INT DEFAULT 1,created INT)""")
@@ -154,6 +156,10 @@ def db():
         entry TEXT DEFAULT '',env TEXT DEFAULT '',status TEXT DEFAULT 'stopped',
         desired INT DEFAULT 0,pid INT DEFAULT 0,restarts INT DEFAULT 0,
         last_error TEXT DEFAULT '',created INT,updated INT)""")
+    bcols = [r[1] for r in c.execute("PRAGMA table_info(bot_projects)")]
+    for col, typ in [("enabled", "INT DEFAULT 1"), ("bot_username", "TEXT DEFAULT ''"),
+                     ("started_at", "INT DEFAULT 0")]:
+        if col not in bcols: c.execute(f"ALTER TABLE bot_projects ADD COLUMN {col} {typ}")
     c.execute("""CREATE TABLE IF NOT EXISTS bot_files(id INTEGER PRIMARY KEY,project_id TEXT,user_id INT,
         path TEXT,content BLOB,size INT DEFAULT 0,updated INT,UNIQUE(project_id,path))""")
     c.execute("""CREATE TABLE IF NOT EXISTS gift_codes(id INTEGER PRIMARY KEY,code TEXT UNIQUE,
@@ -639,17 +645,77 @@ def avatar_html(u, size=None):
         return f'<div class=avatar{style}><img src="{esc(photo)}" alt="" referrerpolicy=no-referrer></div>'
     return f'<div class=avatar{style}>{esc(((u["name"] if u else "") or "M")[:1].upper())}</div>'
 
+
+THEME_COLORS = {
+ "blue": ("নীল", "#155eef", "#7c3aed"), "purple": ("বেগুনি", "#7c3aed", "#e2136e"),
+ "pink": ("গোলাপি", "#f43f8e", "#c2185b"), "green": ("সবুজ", "#00a86b", "#047857"),
+ "orange": ("কমলা", "#fb923c", "#ea580c"), "red": ("লাল", "#ef4444", "#e11d48"),
+ "gold": ("সোনালি", "#f5a623", "#b45309"), "teal": ("টিল", "#14b8a6", "#0f766e"),
+}
+THEME_EFFECTS = {"none":"কোনো effect নেই","glow":"Glow","glass":"Glass","neon":"Neon","rainbow":"Rainbow"}
+def theme_css(u):
+    if not u: return ""
+    try:
+        mode = u["theme_mode"] or "white"; color = u["theme_color"] or "blue"; effect = u["theme_effect"] or "none"
+    except Exception:
+        mode, color, effect = "white", "blue", "none"
+    if color not in THEME_COLORS: color = "blue"
+    _, a, b = THEME_COLORS[color]
+    css = f"""
+button:not(.btn2):not(.btn3):not(.btng):not(.btnr):not(.btnp):not(.btns),.btn:not(.btn2):not(.btn3):not(.btng):not(.btnr):not(.btnp):not(.btns),.seg button.act,.nav a.act{{background:linear-gradient(90deg,{a},{b})!important}}
+.hero{{background:linear-gradient(120deg,{a},{b})!important}}
+.welc,a,.plancard .pname{{color:{a}}}
+.side a.act,.aside a.act{{border-color:{a}66!important}}
+input:focus,textarea:focus,select:focus{{outline-color:{a}!important}}
+.switch input{{accent-color:{a}}}
+"""
+    if mode == "black":
+        css += f"""
+body{{background:#070b18!important;color:#eef3ff!important}}
+.card,.top,.stat,.plancard,.shortcuts a,.side,.aside,.joinrow,.welcomecard{{background:#121a30!important;color:#eef3ff!important;border-color:#26365e!important}}
+.nav{{background:rgba(10,15,32,.97)!important;border-color:#26365e!important}}
+.atop{{background:rgba(7,11,24,.94)!important}}
+.small,.sub,.stat span,.plancard .pprice span,.pfeat,label{{color:#9fb0d0!important}}
+.plancard .pprice,h1,h2,h3,b{{color:#eef3ff}}
+input,textarea,select{{background:#0b1226!important;color:#eef3ff!important;border-color:#2b3d68!important}}
+.btns{{background:#1b2747!important;color:#eef3ff!important;border-color:#2b3d68!important}}
+.side a,.aside a,.shortcuts a,.nav a{{color:#dbe7ff!important}}
+.side a.act,.aside a.act{{background:#1b2747!important;color:#fff!important}}
+.seg{{background:#0b1226!important;border-color:#2b3d68!important}}
+.upload{{background:#0b1226!important}}
+.refcode{{background:#171233!important;color:#d8ccff!important}}
+"""
+    if effect == "glow":
+        css += f".card,.top,.stat,.plancard{{box-shadow:0 8px 30px {a}45!important}}button,.btn{{box-shadow:0 8px 24px {a}66!important}}"
+    elif effect == "glass":
+        css += ".card,.top,.stat,.plancard,.shortcuts a{backdrop-filter:blur(14px);background:rgba(255,255,255,.72)!important}" + (".card,.top,.stat,.plancard,.shortcuts a{background:rgba(18,26,48,.72)!important}" if mode=="black" else "")
+    elif effect == "neon":
+        css += f".card,.top,.plancard{{border:1.5px solid {a}!important;box-shadow:0 0 18px {a}88,inset 0 0 12px {a}33!important}}"
+    elif effect == "rainbow":
+        css += """
+@keyframes themeRainbow{0%{background-position:0% 50%}50%{background-position:100% 50%}100%{background-position:0% 50%}}
+.hero,button.bigbtn,.btn.bigbtn{background:linear-gradient(90deg,#155eef,#7c3aed,#e2136e,#f5a623,#00a86b,#155eef)!important;background-size:300% 300%!important;animation:themeRainbow 6s ease infinite}
+"""
+    return css
+def fmt_uptime(sec):
+    sec=max(0,int(sec or 0)); d,sec=divmod(sec,86400); h,sec=divmod(sec,3600); m,sec=divmod(sec,60)
+    return (f"{d} দিন " if d else "")+(f"{h} ঘণ্টা " if h else "")+f"{m} মিনিট {sec} সেকেন্ড"
+
 def page(c, title, body, u=None, active="home", admin=False, msg="", err=""):
     name = esc(setting(c, "site_name"))
     ann = setting(c, "announcement")
     menu_items = [("/", "home", "i6", "হোম", "home"), ("/sites", "globe", "i2", "আমার সাইট", "sites"),
-                  ("/create", "globe", "i1", "All Coding Hosting", "create"),
+                  ("/site-hosting", "globe", "i1", "Site Hosting — All Coding", "create"),
+                  ("/html-hosting", "file", "i2", "HTML Hosting — এক পেজ", "html"),
                   ("/cpanel", "server", "i3", "cPanel — বড় সাইট", "cpanel"),
                   ("/bot", "bot", "i5", "Bot Hosting — Python Bot", "bot"),
                   ("/plan", "crown", "i1", "Plan", "plan"),
                   ("/gift", "gift", "i5", "Gift Code", "gift"),
                   ("/refer", "gift", "i1", "Refer / আয় করো", "refer"),
-                  ("/deposit", "wallet", "i4", "ডিপোজিট", "deposit"), ("/profile", "user", "i6", "প্রোফাইল", "profile")]
+                  ("/deposit/auto-pay", "bolt", "i3", "Auto Pay", "deposit"),
+                  ("/deposit/manual-pay", "card", "i4", "Manually Pay", "manual"),
+                  ("/appearance", "sliders", "i5", "Colour / Effect", "appearance"),
+                  ("/profile", "user", "i6", "প্রোফাইল", "profile")]
     drawer_links = "".join(
         f'<a class="{"act" if active==k else ""}" href="{h}"><i class={cls}>{icon(i,18)}</i>{t}</a>'
         for h, i, cls, t, k in menu_items)
@@ -674,7 +740,7 @@ def page(c, title, body, u=None, active="home", admin=False, msg="", err=""):
            f'<div class=sub>{esc(setting(c,"welcome"))}</div></div>')
     return f"""<!doctype html><html lang=bn><head><meta charset=utf-8>
 <meta name=viewport content='width=device-width,initial-scale=1'><meta name=csrf content="{csrf_token()}"><title>{esc(title)} | {name}</title>
-<script src="https://telegram.org/js/telegram-web-app.js"></script><style>{CSS}</style></head><body>
+<script src="https://telegram.org/js/telegram-web-app.js"></script><style>{CSS}{theme_css(u)}</style></head><body>
 <div class=wrap><div class=top>{top}</div>
 {f'<div class=notice>{esc(ann)}</div>' if ann else ''}
 {f'<div class=ok>{esc(msg)}</div>' if msg else ''}{f'<div class=err>{esc(err)}</div>' if err else ''}
@@ -865,8 +931,8 @@ def cpanel_page(c, u, title, body, tab="home", msg="", err="", pid=""):
         return f'<a class="{"act" if tab==key else ""}" href="{href}"><i class={cls}>{icon(ic,17)}</i>{text}</a>'
     menu = '<div class=agroup>CPANEL</div>'
     menu += link("/cpanel", "server", "i3", "Dashboard", "home")
-    menu += link("/cpanel#sites", "globe", "i2", "আমার সাইট", "sites")
-    menu += link("/cpanel#create", "plus", "i3", "নতুন সাইট তৈরি", "create")
+    menu += link("/cpanel/my", "globe", "i2", "আমার সাইট", "sites")
+    menu += link("/cpanel/new", "plus", "i3", "নতুন সাইট তৈরি", "create")
     # Prottek site-er File Manager side menu-te alada button
     try:
         projects = c.execute("SELECT id,name,enabled FROM cpanel_projects WHERE user_id=? AND COALESCE(kind,'cpanel')='cpanel' ORDER BY created DESC LIMIT 20",
@@ -881,15 +947,17 @@ def cpanel_page(c, u, title, body, tab="home", msg="", err="", pid=""):
                      f'<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{esc(pr["name"])}</span></a>')
     menu += '<div class=agroup>PLAN</div>'
     menu += link("/plan", "crown", "i1", "Plan", "plan")
-    menu += link("/deposit", "wallet", "i4", "ডিপোজিট", "deposit")
+    menu += link("/deposit/auto-pay", "bolt", "i3", "Auto Pay", "deposit")
+    menu += link("/deposit/manual-pay", "card", "i4", "Manually Pay", "manual")
     menu += '<div class=agroup>অন্য Panel</div>'
     menu += link("/", "home", "i6", "Member Panel", "member")
+    menu += link("/appearance", "sliders", "i5", "Colour / Effect", "appearance")
     uname = ""
     try: uname = ("@" + u["username"]) if u and u["username"] else ""
     except Exception: uname = ""
     return f"""<!doctype html><html lang=bn><head><meta charset=utf-8>
 <meta name=viewport content='width=device-width,initial-scale=1'><meta name=csrf content="{csrf_token()}"><title>cPanel — {esc(title)} | {name}</title>
-<script src="https://telegram.org/js/telegram-web-app.js"></script><style>{CPANEL_CSS}</style></head><body>
+<script src="https://telegram.org/js/telegram-web-app.js"></script><style>{CPANEL_CSS}{theme_css(u)}</style></head><body>
 <div class=scrim id=scrim onclick="toggleSide(0)"></div>
 <aside class=aside id=aside><div class=abrand>{av}
 <div style="min-width:0"><b>{esc(u["name"] or "Member") if u else name}</b><span style="color:#047857">CPANEL</span>
@@ -937,8 +1005,8 @@ def bot_page(c, u, title, body, tab="home", msg="", err="", pid=""):
         return f'<a class="{"act" if tab==key else ""}" href="{href}"><i class={cls}>{icon(ic,17)}</i>{text}</a>'
     menu = '<div class=agroup>BOT HOSTING</div>'
     menu += link("/bot", "bot", "i5", "Dashboard", "home")
-    menu += link("/bot#bots", "layers", "i6", "আমার Bot", "bots")
-    menu += link("/bot#create", "plus", "i3", "নতুন Bot তৈরি", "create")
+    menu += link("/bot/my", "layers", "i6", "আমার Bot", "bots")
+    menu += link("/bot/new", "plus", "i3", "নতুন Bot তৈরি", "create")
     try:
         projects = c.execute("SELECT id,name,status FROM bot_projects WHERE user_id=? ORDER BY created DESC LIMIT 20",
                              (u["id"],)).fetchall() if u else []
@@ -955,16 +1023,18 @@ def bot_page(c, u, title, body, tab="home", msg="", err="", pid=""):
                      f'{"ON" if st=="running" else ("Error" if st=="error" else "OFF")}</span></a>')
     menu += '<div class=agroup>PLAN</div>'
     menu += link("/plan", "crown", "i1", "Plan", "plan")
-    menu += link("/deposit", "wallet", "i4", "ডিপোজিট", "deposit")
+    menu += link("/deposit/auto-pay", "bolt", "i3", "Auto Pay", "deposit")
+    menu += link("/deposit/manual-pay", "card", "i4", "Manually Pay", "manual")
     menu += '<div class=agroup>অন্য Panel</div>'
     menu += link("/", "home", "i6", "Member Panel", "member")
     menu += link("/cpanel", "server", "i3", "cPanel", "cpanel")
+    menu += link("/appearance", "sliders", "i5", "Colour / Effect", "appearance")
     uname = ""
     try: uname = ("@" + u["username"]) if u and u["username"] else ""
     except Exception: uname = ""
     return f"""<!doctype html><html lang=bn><head><meta charset=utf-8>
 <meta name=viewport content='width=device-width,initial-scale=1'><meta name=csrf content="{csrf_token()}"><title>Bot Hosting — {esc(title)} | {name}</title>
-<script src="https://telegram.org/js/telegram-web-app.js"></script><style>{BOT_CSS}</style></head><body>
+<script src="https://telegram.org/js/telegram-web-app.js"></script><style>{BOT_CSS}{theme_css(u)}</style></head><body>
 <div class=scrim id=scrim onclick="toggleSide(0)"></div>
 <aside class=aside id=aside><div class=abrand>{av}
 <div style="min-width:0"><b>{esc(u["name"] or "Member") if u else name}</b><span style="color:#c2185b">BOT HOSTING</span>
@@ -1425,6 +1495,12 @@ def bot_start(pid, manual=False):
         c.execute("UPDATE bot_projects SET status='stopped',desired=0,last_error=? WHERE id=?",
                   ("আইডি ব্যান", pid)); c.commit(); c.close()
         return False, "আইডি ব্যান করা হয়েছে"
+    try: bot_enabled = bool(pr["enabled"])
+    except Exception: bot_enabled = True
+    if not bot_enabled:
+        c.execute("UPDATE bot_projects SET status='stopped',desired=0,last_error=? WHERE id=?",
+                  ("Bot OFF করা আছে — ON করলেই চলবে", pid)); c.commit(); c.close()
+        return False, "Bot OFF করা আছে — ON করলেই চলবে"
     if not bot_access(c, owner):
         c.execute("UPDATE bot_projects SET status='stopped',last_error=? WHERE id=?",
                   ("Plan-এ Bot Hosting নেই / মেয়াদ শেষ", pid)); c.commit(); c.close()
@@ -1509,8 +1585,8 @@ def bot_start(pid, manual=False):
         _bot_procs[pid] = {"proc": proc, "started": time.time(),
                            "restarts": [] if manual else old.get("restarts", [])}
     c.execute("""UPDATE bot_projects SET status='running',desired=1,pid=?,entry=?,
-                 last_error='',updated=? WHERE id=?""",
-              (proc.pid, entry, int(time.time()), pid))
+                 last_error='',started_at=?,updated=? WHERE id=?""",
+              (proc.pid, entry, int(time.time()), int(time.time()), pid))
     c.commit(); c.close()
     return True, "Bot চালু হয়েছে"
 def bot_stop(pid, keep_desired=False, reason=""):
@@ -1563,7 +1639,7 @@ def bot_monitor():
                 owner = {k: pr[k] for k in ("plan_id","plan_name","plan_until","plan_sites",
                                             "plan_cpanel","plan_storage_mb","plan_bot","plan_bot_limit")}
                 owner["telegram_id"] = pr["owner_tg"]; owner["id"] = pr["user_id"]
-                c2 = db(); allowed = bot_access(c2, owner) and not (pr["banned"] and not is_admin(owner)); c2.close()
+                c2 = db(); allowed = bot_access(c2, owner) and bool(pr["enabled"]) and not (pr["banned"] and not is_admin(owner)); c2.close()
                 with _bot_lock:
                     ent = _bot_procs.get(pid)
                 running = bool(ent and ent["proc"].poll() is None)
@@ -1724,7 +1800,7 @@ class H(BaseHTTPRequestHandler):
         msg, err = q.get("msg", ""), q.get("err", "")
         if u and u["banned"] and not is_admin(u) and not p.startswith(("/s/", "/h/")):
             return self.send_html(gate_html(c, "আইডি ব্যান করা হয়েছে। সাপোর্টে যোগাযোগ করো।"), 403)
-        if u and p in ("/", "/sites", "/create", "/deposit", "/profile", "/plan", "/refer", "/gift", "/cpanel", "/bot") or \
+        if u and p in ("/", "/sites", "/create", "/site-hosting", "/html-hosting", "/appearance", "/deposit", "/deposit/auto-pay", "/deposit/manual-pay", "/profile", "/plan", "/refer", "/gift", "/cpanel", "/cpanel/new", "/cpanel/my", "/bot", "/bot/new", "/bot/my") or \
            (u and (p.startswith(("/edit/", "/cpanel/", "/bot/")) or p.startswith("/deposit/verify/"))):
             missing = force_join_missing(c, u, fresh=q.get("recheck") == "1")
             if missing: return self.join_gate(c, u, missing)
@@ -1826,7 +1902,7 @@ class H(BaseHTTPRequestHandler):
                 {"zip","rar","7z","tar","gz","doc","docx","xls","xlsx","ppt","pptx","odt","apk","bin"} else ""
             c.close(); return self.send_bytes(data, ctype, cache=60, download_name=dl)
         if p == "/logout": return self.redirect("/", "token=; Path=/; Max-Age=0; SameSite=Lax")
-        if not u and (p in ("/", "/sites", "/create", "/deposit", "/profile", "/plan", "/refer", "/gift", "/admin", "/cpanel", "/bot")
+        if not u and (p in ("/", "/sites", "/create", "/site-hosting", "/html-hosting", "/appearance", "/deposit", "/deposit/auto-pay", "/deposit/manual-pay", "/profile", "/plan", "/refer", "/gift", "/admin", "/cpanel", "/cpanel/new", "/cpanel/my", "/bot", "/bot/new", "/bot/my")
                       or p.startswith(("/edit/", "/cpanel/", "/bot/", "/admin/")) or p.startswith("/deposit/verify/")):
             # Telegram chara Chrome-e panel khulbe na, coding-o jabe na.
             return self.need_login(c)
@@ -1843,40 +1919,28 @@ class H(BaseHTTPRequestHandler):
                          else ("Lifetime" if pi["active"] else "নেই")))
             plan_sub = ("সব খোলা" if adm else (esc(pi["name"]) + " plan" if pi["active"] else "Plan কিনো"))
             if can_host:
-                create_card = f"""<div class=card hostbox><div class=sec><div class="ic i1">{icon("globe",18)}</div><h3>All Coding Hosting — নতুন সাইট</h3></div>
-            <p class=small>খালি HTML না — <b>সব coding hosting</b> হবে: ZIP দিলে ভিতরের HTML/CSS/JS/PHP/Python/ছবি সব ফাইল বসবে, অথবা অনেক ফাইল একসাথে সিলেক্ট করো।</p>
-            <label>সাইটের নাম</label><input class=hname required placeholder="যেমন: My Website">
-            <div class=upload onclick="this.parentNode.querySelector('.hfiles').click()"><b>{icon("archive",18)} ZIP / সব Coding ফাইল আপলোড</b><span class=hfname>ট্যাপ করে ZIP বা ফাইল সিলেক্ট করো (মোট সর্বোচ্চ 11 MB)</span></div>
-            <input type=file class=hfiles multiple style="display:none"
-              onchange="this.parentNode.querySelector('.hfname').textContent=[].slice.call(this.files).map(function(f){{return f.name;}}).join(', ')">
-            <button class=bigbtn onclick="hostingCreate(this)">{icon("bolt",18)} Hosting করে লিংক তৈরি করুন</button>
-            <div class="small hmsg" style="margin-top:8px"></div>
-            <p class=small>HTML/CSS/JS সাইট লিংকে চলবে। PHP/Python-এর মতো server code ফাইল হিসেবে থাকবে, এই static hosting-এ run হবে না।</p></div>
-            <div class=card><div class=sec><div class="ic i3">{icon("plus",18)}</div><h3>এক পেজের HTML লিংক</h3></div>
-            <form method=post action=/create>
-            <label>সাইটের নাম</label><input name=name required placeholder="যেমন: My Game Page">
-            <div class=seg><button type=button class=act id=segUp onclick="segMode(1)">HTML ফাইল আপলোড</button>
-            <button type=button id=segPaste onclick="segMode(0)">কোড পেস্ট করুন</button></div>
-            <div class=upload id=upBox onclick="document.getElementById('f').click()"><b>{icon("upload",18)} index.html ফাইল দিন</b><span id=fname>ট্যাপ করে ফাইল সিলেক্ট করুন</span></div>
-            <input type=file id=f accept=".html,.htm" style="display:none" onchange="var f=this.files[0];if(f){{document.getElementById('fname').textContent=f.name;f.text().then(t=>document.getElementById('html').value=t)}}">
-            <textarea id=html name=html rows=7 required placeholder="এখানে HTML কোড পেস্ট করুন" style="display:none"></textarea>
-            <button class=bigbtn>{icon("bolt",18)} লিংক তৈরি করুন</button></form></div>
-            <script>function segMode(up){{document.getElementById('segUp').className=up?'act':'';document.getElementById('segPaste').className=up?'':'act';
-            document.getElementById('upBox').style.display=up?'block':'none';document.getElementById('html').style.display=up?'none':'block';}}</script>"""
+                create_card = f"""<div class=card><div class=sec><div class="ic i1">{icon("globe",18)}</div><h3>Hosting — আলাদা Page</h3></div>
+            <p class=small>যেটা চাপ দেবে সেটার আলাদা page খুলবে, ওইখানেই সব হবে।</p>
+            <a class="btn bigbtn" href=/site-hosting>{icon("globe",18)} Site Hosting — All Coding</a>
+            <a class="btn bigbtn btn2" href=/html-hosting>{icon("file",18)} HTML Hosting — এক পেজের লিংক</a>
+            <a class="btn bigbtn btn3" href=/cpanel>{icon("server",18)} cPanel — বড় সাইট</a>
+            <a class="btn bigbtn btnp" href=/bot>{icon("bot",18)} Bot Hosting — Python Bot</a></div>"""
             else:
                 create_card = f"""<div class=plancard hot><div class=pname>{icon("crown",18)}Hosting করতে Plan লাগবে</div>
             <p class=small style="color:#5b6b8c">{'তোমার plan-এর মেয়াদ শেষ।' if pi['name'] else 'এখনো কোনো plan কেনা হয়নি।'} Plan কিনলেই সব coding hosting করে নিজের লিংক বানাতে পারবে।</p>
             <a class="btn bigbtn" href=/plan>{icon("crown",18)} Plan দেখো ও কিনো</a></div>"""
             home_btns = [
                 ("home_btn_bot", "/bot", "bot", "i5", "Bot Hosting", not (adm or pi["bot"])),
-                ("home_btn_site", "/create", "globe", "i2", "Site Hosting", not can_host),
+                ("home_btn_site", "/site-hosting", "globe", "i2", "Site Hosting", not can_host),
+                ("home_btn_site", "/html-hosting", "file", "i1", "HTML Hosting", not can_host),
                 ("home_btn_cpanel", "/cpanel", "server", "i3", "cPanel", not (adm or pi["cpanel"])),
                 ("home_btn_plan", "/plan", "crown", "i1", "Plan", False),
-                ("home_btn_deposit", "/deposit?type=auto", "bolt", "i3", "Auto Pay", setting(c,"auto_on")!="1"),
-                ("home_btn_deposit", "/deposit?type=manual", "card", "i4", "Manually Pay", setting(c,"manual_on")!="1"),
+                ("home_btn_deposit", "/deposit/auto-pay", "bolt", "i3", "Auto Pay", setting(c,"auto_on")!="1"),
+                ("home_btn_deposit", "/deposit/manual-pay", "card", "i4", "Manually Pay", setting(c,"manual_on")!="1"),
                 ("home_btn_gift", "/gift", "gift", "i5", "Gift Code", setting(c,"gift_on")!="1"),
                 ("home_btn_refer", "/refer", "share", "i1", "Refer আয়", setting(c,"refer_on")!="1"),
                 ("home_btn_sites", "/sites", "layers", "i6", "আমার সাইট", False),
+                ("home_btn_sites", "/appearance", "sliders", "i5", "Colour/Effect", False),
                 ("home_btn_sites", "/profile", "user", "i6", "প্রোফাইল", False),
             ]
             big_cpanel = (f"""<a class="btn bigbtn {'btn3' if (adm or pi['cpanel']) else 'btng'}" href=/cpanel style="margin:11px 0">{icon("server" if (adm or pi['cpanel']) else "lock",19)} {'cPanel খোলো — File Manager' if (adm or pi['cpanel']) else 'cPanel (Lock) — Plan দেখো'}</a>"""
@@ -1902,6 +1966,30 @@ class H(BaseHTTPRequestHandler):
             <p class=small>বন্ধুকে refer link দাও। সে plan কিনলেই তুমি bonus + commission পাবে।</p>
             <a class="btn bigbtn btnp" href=/refer>{icon("share",18)} আমার Refer Link</a></div>"""
             return self.send_html(page(c, "Home", body, u, "home", msg=msg, err=err))
+
+        if p == "/appearance":
+            try:
+                cur_mode, cur_color, cur_effect = u["theme_mode"] or "white", u["theme_color"] or "blue", u["theme_effect"] or "none"
+            except Exception:
+                cur_mode, cur_color, cur_effect = "white", "blue", "none"
+            swatches = "".join(
+                f'<label style="display:block;text-align:center;cursor:pointer"><input type=radio name=theme_color value={k} {"checked" if cur_color==k else ""} style="width:auto">'
+                f'<span style="display:block;height:46px;border-radius:14px;background:linear-gradient(135deg,{a},{b});margin:4px 0"></span>{label}</label>'
+                for k,(label,a,b) in THEME_COLORS.items())
+            effects = "".join(
+                f'<label class=switch><span>{label}</span><input type=radio name=theme_effect value={k} {"checked" if cur_effect==k else ""}></label>'
+                for k,label in THEME_EFFECTS.items())
+            body = f"""<div class=hero><div class=lab>Colour / Effect</div><div class=amt style="font-size:27px">নিজের মতো সাজাও</div>
+            <div class=row><span class=wbtn>{'কালো (Dark)' if cur_mode=='black' else 'সাদা (White)'} · {THEME_COLORS.get(cur_color,THEME_COLORS['blue'])[0]} · {THEME_EFFECTS.get(cur_effect,'')}</span></div></div>
+            <form method=post action=/appearance>
+            <div class=card><h3>সাদা / কালো</h3>
+            <label class=switch><span>সাদা (White)</span><input type=radio name=theme_mode value=white {'checked' if cur_mode!='black' else ''}></label>
+            <label class=switch><span>কালো (Black / Dark)</span><input type=radio name=theme_mode value=black {'checked' if cur_mode=='black' else ''}></label></div>
+            <div class=card><h3>Colour বেছে নাও</h3><div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px">{swatches}</div></div>
+            <div class=card><h3>Effect বেছে নাও</h3>{effects}</div>
+            <button class=bigbtn>{icon("check",18)} Save করো — সব Panel-এ লাগবে</button></form>
+            <p class=small>Member Panel, Site Hosting, cPanel আর Bot Hosting — সব জায়গায় তোমার colour/effect থাকবে। Admin Panel আলাদা সাদাই থাকবে।</p>"""
+            return self.send_html(page(c, "Colour / Effect", body, u, "appearance", msg=msg, err=err))
         if p == "/gift":
             mine = ""
             for r in c.execute("""SELECT gr.*,g.code FROM gift_redemptions gr
@@ -2026,9 +2114,16 @@ class H(BaseHTTPRequestHandler):
                        if (is_admin(u) or pi_s["bot"]) else
                        f'<a class="btn bigbtn btng" href=/bot style="margin:4px 0 11px">{icon("lock",19)} Bot Hosting (Lock) — Plan দেখো</a>')
             return self.send_html(page(c, "My Sites", "<h2>আমার সাইট</h2>" + cp_btn + bot_btn +
-                (items or "<div class=card>এখনো সাইট নেই। <a href=/create>তৈরি করো</a></div>"),
+                (items or "<div class=card>এখনো সাইট নেই। <a href=/site-hosting>তৈরি করো</a></div>"),
                 u, "sites", msg=msg, err=err))
-        if p == "/create" or p.startswith("/edit/"):
+        if p == "/create":
+            body = f"""<div class=card><h2>কোন Hosting করবে?</h2><p class=small>প্রতিটার আলাদা page খুলবে।</p>
+            <a class="btn bigbtn" href=/site-hosting>{icon("globe",18)} Site Hosting — All Coding</a>
+            <a class="btn bigbtn btn2" href=/html-hosting>{icon("file",18)} HTML Hosting — এক পেজ</a>
+            <a class="btn bigbtn btn3" href=/cpanel>{icon("server",18)} cPanel</a>
+            <a class="btn bigbtn btnp" href=/bot>{icon("bot",18)} Bot Hosting</a></div>"""
+            return self.send_html(page(c, "Hosting", body, u, "create", msg=msg, err=err))
+        if p in ("/site-hosting", "/html-hosting") or p.startswith("/edit/"):
             s = None
             if p.startswith("/edit/"):
                 s = c.execute("SELECT * FROM sites WHERE id=? AND user_id=?", (p[6:], u["id"])).fetchone()
@@ -2040,7 +2135,7 @@ class H(BaseHTTPRequestHandler):
                 n = c.execute("SELECT COUNT(*) n FROM sites WHERE user_id=?", (u["id"],)).fetchone()["n"]
                 if pi["sites"] and n >= pi["sites"]:
                     return self.redirect("/plan?err=" + quote(f"তোমার plan-এ {pi['sites']}টা সাইটের limit শেষ, বড় plan কিনো"))
-            host_box = "" if s else f"""<div class=card hostbox><div class=sec><div class="ic i1">{icon("globe",18)}</div><h3>All Coding Hosting</h3></div>
+            host_box = "" if (s or p != "/site-hosting") else f"""<div class=card hostbox><div class=sec><div class="ic i1">{icon("globe",18)}</div><h3>All Coding Hosting</h3></div>
             <p class=small>খালি HTML না — ZIP বা HTML/CSS/JS/PHP/Python/ছবি সব coding ফাইল একসাথে hosting হবে।</p>
             <label>সাইটের নাম</label><input class=hname placeholder="যেমন: My Website">
             <div class=upload onclick="this.parentNode.querySelector('.hfiles').click()"><b>{icon("archive",18)} ZIP / সব Coding ফাইল আপলোড</b><span class=hfname>ট্যাপ করে ZIP বা ফাইল সিলেক্ট করো (মোট সর্বোচ্চ 11 MB)</span></div>
@@ -2049,15 +2144,17 @@ class H(BaseHTTPRequestHandler):
             <button class=bigbtn onclick="hostingCreate(this)">{icon("bolt",18)} Hosting করে লিংক তৈরি করুন</button>
             <div class="small hmsg" style="margin-top:8px"></div>
             <p class=small>HTML/CSS/JS সাইট লিংকে চলবে। PHP/Python server code ফাইল হিসেবে থাকবে, run হবে না (static hosting)।</p></div>"""
-            body = host_box + f"""<div class=card><h2>{'Edit' if s else 'এক পেজের HTML লিংক'}</h2>
+            html_card = "" if p == "/site-hosting" else f"""<div class=card><h2>{'Edit' if s else 'এক পেজের HTML লিংক'}</h2>
             {'' if s else f"<p class=small>Plan: <b>{'সব খোলা' if is_admin(u) else esc(plan_info(c,u)['name'])}</b> · ব্যালেন্স: <b>{money(u['balance'])}</b></p>"}
             <form method=post action={'/edit/'+s['id'] if s else '/create'}>
             <label>Page name</label><input name=name value="{esc(s['name']) if s else ''}" required>
             <label>HTML file upload (চাইলে)</label><input type=file accept=".html,.htm" onchange="var f=this.files[0];if(f)f.text().then(t=>document.getElementById('html').value=t)">
             <label>HTML code</label><textarea id=html name=html rows=9 required placeholder='&lt;html&gt;...'>{esc(s['html']) if s else ''}</textarea>
             <button class=bigbtn>{icon("check" if s else "bolt",18)} {'Save' if s else 'লিংক তৈরি করুন'}</button></form></div>"""
-            return self.send_html(page(c, "Create", body, u, "create", msg=msg, err=err))
-        if p == "/deposit":
+            body = host_box + html_card
+            title_p = "Site Hosting" if p == "/site-hosting" else ("HTML Hosting" if p == "/html-hosting" else "Edit")
+            return self.send_html(page(c, title_p, body, u, "create" if p == "/site-hosting" else "html", msg=msg, err=err))
+        if p in ("/deposit", "/deposit/auto-pay", "/deposit/manual-pay"):
             deps = c.execute("SELECT * FROM deposits WHERE user_id=? ORDER BY id DESC LIMIT 30", (u["id"],)).fetchall()
             nums = ""
             for m in ("bkash", "nagad", "rocket"):
@@ -2085,10 +2182,10 @@ class H(BaseHTTPRequestHandler):
             <form method=post action=/deposit/manual><label>Amount (৳)</label><input name=amount type=number step=any required>
             <label>Method</label><select name=method><option value=bkash>bKash</option><option value=nagad>Nagad</option><option value=rocket>Rocket</option></select>
             <label>TrxID</label><input name=trx_id required><button class=bigbtn>{icon("check",18)} Submit</button></form></div>""" if setting(c, 'manual_on') == '1' else '<div class=card>Manual deposit এখন বন্ধ আছে।</div>'
-            dtype = q.get("type", "")
+            dtype = "auto" if p.endswith("/auto-pay") else ("manual" if p.endswith("/manual-pay") else q.get("type", ""))
             pay_btns = f"""<div class=row style="margin:2px 0 12px">
-            <a class="btn bigbtn btn3" style="flex:1;min-width:140px" href="/deposit?type=auto">{icon("bolt",19)} Auto Pay</a>
-            <a class="btn bigbtn btng" style="flex:1;min-width:140px" href="/deposit?type=manual">{icon("card",19)} Manually Pay</a></div>"""
+            <a class="btn bigbtn btn3" style="flex:1;min-width:140px" href="/deposit/auto-pay">{icon("bolt",19)} Auto Pay</a>
+            <a class="btn bigbtn btng" style="flex:1;min-width:140px" href="/deposit/manual-pay">{icon("card",19)} Manually Pay</a></div>"""
             chosen = auto_card if dtype == "auto" else (manual_card if dtype == "manual" else "")
             body = f"""<div class=hero><div class=lab>বর্তমান ব্যালেন্স</div><div class=amt>{money(u['balance'])}</div>
             <div class=row><a class=gbtn href=/plan>{icon("crown",17)}Plan কিনো</a></div></div>
@@ -2124,6 +2221,7 @@ class H(BaseHTTPRequestHandler):
             <p class=small>Refer link শেয়ার করে bonus + commission আয় করো।</p>
             <a class="btn bigbtn btnp" href=/refer>{icon("share",18)} Refer Link দেখো</a></div>
             <a class="btn bigbtn btnp" href=/gift style="margin:11px 0">{icon("gift",19)} Gift Code Redeem করো</a>
+            <a class="btn bigbtn btn2" href=/appearance style="margin:11px 0">{icon("sliders",19)} Colour / Effect — সাদা/কালো সাজাও</a>
             <a class="btn bigbtn {'btn3' if (is_admin(u) or pi['cpanel']) else 'btng'}" href=/cpanel style="margin:11px 0">{icon("server" if (is_admin(u) or pi['cpanel']) else "lock",19)} {'cPanel খোলো — File Manager' if (is_admin(u) or pi['cpanel']) else 'cPanel (Lock) — Plan দেখো'}</a>
             <a class="btn bigbtn {'btnp' if (is_admin(u) or pi['bot']) else 'btng'}" href=/bot style="margin:11px 0">{icon("bot" if (is_admin(u) or pi['bot']) else "lock",19)} {'Bot Hosting খোলো — Python Bot' if (is_admin(u) or pi['bot']) else 'Bot Hosting (Lock) — Plan দেখো'}</a>
 """
@@ -2139,8 +2237,21 @@ class H(BaseHTTPRequestHandler):
                     z.writestr(r["path"], bytes(r["content"] or b""))
             return self.send_bytes(buf.getvalue(), "application/zip", cache=0,
                                    download_name=f"{pr['name']}.zip")
-        if p == "/bot":
-            return self.bot_home(c, u, msg, err)
+        if p in ("/bot", "/bot/new", "/bot/my"):
+            return self.bot_home(c, u, msg, err, view="new" if p.endswith("/new") else ("my" if p.endswith("/my") else "dash"))
+        mo = re.match(r"^/bot/([A-Za-z0-9]+)/open$", p)
+        if mo:
+            if not bot_access(c, u): return self.bot_lock(c, u)
+            pr_o = c.execute("SELECT * FROM bot_projects WHERE id=? AND user_id=?", (mo.group(1), u["id"])).fetchone()
+            if not pr_o: return self.redirect("/bot/my?err=" + quote("Bot পাওয়া যায়নি"))
+            uname_o = pr_o["bot_username"] or ""
+            if not uname_o:
+                tok_o = str(bot_env_load(c, pr_o).get("BOT_TOKEN", ""))
+                uname_o = _member_bot_username(tok_o)
+                if uname_o:
+                    c.execute("UPDATE bot_projects SET bot_username=? WHERE id=?", (uname_o, pr_o["id"])); c.commit()
+            if uname_o: return self.redirect(f"https://t.me/{uname_o}")
+            return self.redirect(f"/bot/{pr_o['id']}?err=" + quote("Bot Open হবে না — আগে ঠিক BOT_TOKEN বসাও"))
         mb = re.match(r"^/bot/([A-Za-z0-9]+)(?:/(edit|export\.zip))?$", p)
         if mb:
             pid_b, act_b = mb.groups()
@@ -2156,8 +2267,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send_bytes(buf.getvalue(), "application/zip", cache=0,
                                        download_name=f"{pr['name']}.zip")
             return self.bot_detail(c, u, pid_b, msg, err)
-        if p == "/cpanel":
-            return self.cpanel_home(c, u, msg, err)
+        if p in ("/cpanel", "/cpanel/new", "/cpanel/my"):
+            return self.cpanel_home(c, u, msg, err, view="new" if p.endswith("/new") else ("my" if p.endswith("/my") else "dash"))
         mcp = re.match(r"^/cpanel/([A-Za-z0-9]+)(?:/(edit|download|export\.zip))?$", p)
         if mcp:
             pid, act = mcp.groups()
@@ -2235,7 +2346,7 @@ class H(BaseHTTPRequestHandler):
         <h2>cPanel-ওয়ালা Plan</h2>{cards or '<div class=card>এখনো cPanel-ওয়ালা plan সেট হয়নি, Admin-কে বলো।</div>'}"""
         return self.send_html(cpanel_page(c, u, "cPanel Lock", body, tab="home", msg=msg, err=err))
 
-    def cpanel_home(self, c, u, msg="", err=""):
+    def cpanel_home(self, c, u, msg="", err="", view="dash"):
         if not cpanel_access(c, u): return self.cpanel_lock(c, u, msg, err)
         used = cpanel_used(c, u["id"]); limit = cpanel_storage_limit(c, u)
         pi = plan_info(c, u)
@@ -2255,17 +2366,22 @@ class H(BaseHTTPRequestHandler):
             <a class="btn btng" href=/h/{pr['id']}/ target=_blank>{icon("eye",16)}সাইট খোলো</a>
             <form class=inline method=post action=/cpanel/{pr['id']}/toggle><button class=btns>{'OFF করো' if pr['enabled'] else 'ON করো'}</button></form>
             <form class=inline method=post action=/cpanel/{pr['id']}/delete onsubmit="return confirm('Site + sob file delete hobe?')"><button class=btnr>{icon("trash",16)}Delete</button></form></div></div>"""
-        body = f"""<div class=hero><div class=lab>cPanel — বড় সাইট hosting</div>
+        hero = f"""<div class=hero><div class=lab>cPanel — বড় সাইট hosting</div>
         <div class=amt style="font-size:27px">{'সব খোলা — plan লাগবে না' if is_admin(u) else esc(pi['name']) + ' plan'}</div>
         <div class=row><span class=wbtn>{icon("archive",16)}Storage {fmt_bytes(used)}{' / ' + fmt_bytes(limit) if limit else ' / Unlimited'}</span></div>
         {f'<div class=progress style="margin-top:12px"><i style="width:{pct}%"></i></div>' if limit else ''}</div>
-        <div class=card id=create><div class=sec><div class="ic i3">{icon("plus",18)}</div><h3>নতুন বড় সাইট তৈরি</h3></div>
+        <div class=card><h3>আলাদা Page</h3>
+        <a class="btn bigbtn btn3" href=/cpanel/new>{icon("plus",18)} নতুন সাইট তৈরি</a>
+        <a class="btn bigbtn btn2" href=/cpanel/my>{icon("globe",18)} আমার cPanel সাইট</a></div>"""
+        create = f"""<div class=card id=create><div class=sec><div class="ic i3">{icon("plus",18)}</div><h3>নতুন বড় সাইট তৈরি</h3></div>
         <form method=post action=/cpanel/create><label>সাইটের নাম</label>
         <input name=name required placeholder="যেমন: My Big Website">
         <button class=bigbtn>{icon("server",18)} সাইট তৈরি করো</button></form>
-        <p class=small>সাইট তৈরি হলে File Manager-এ সব coding ফাইল/folder/ZIP আপলোড করে বড় সাইট চালাতে পারবে। লিংক হবে /h/ছোট-id/ ধরনের।</p></div>
-        <h2 id=sites>আমার cPanel সাইট</h2>{rows or '<div class=card>এখনো cPanel সাইট নেই। উপরে নাম দিয়ে তৈরি করো।</div>'}"""
-        return self.send_html(cpanel_page(c, u, "cPanel Dashboard", body, tab="home", msg=msg, err=err))
+        <p class=small>সাইট তৈরি হলে File Manager-এ সব coding ফাইল/folder/ZIP আপলোড করে বড় সাইট চালাতে পারবে। লিংক হবে /h/ছোট-id/ ধরনের।</p></div>"""
+        listing = f"<h2 id=sites>আমার cPanel সাইট</h2>" + (rows or '<div class=card>এখনো cPanel সাইট নেই। <a href=/cpanel/new>নতুন তৈরি করো</a></div>')
+        body = create if view == "new" else (listing if view == "my" else hero)
+        title_v = "নতুন cPanel সাইট" if view == "new" else ("আমার cPanel সাইট" if view == "my" else "cPanel Dashboard")
+        return self.send_html(cpanel_page(c, u, title_v, body, tab=view if view in ("new","my") else "home", msg=msg, err=err))
 
     def cpanel_manager(self, c, u, pid, q, msg="", err=""):
         if not cpanel_access(c, u): return self.cpanel_lock(c, u, msg, err)
@@ -2426,7 +2542,7 @@ class H(BaseHTTPRequestHandler):
         <h2>Bot Hosting-ওয়ালা Plan</h2>{cards or '<div class=card>এখনো Bot Hosting-ওয়ালা plan সেট হয়নি, Admin-কে বলো।</div>'}"""
         return self.send_html(bot_page(c, u, "Bot Hosting Lock", body, tab="home", msg=msg, err=err))
 
-    def bot_home(self, c, u, msg="", err=""):
+    def bot_home(self, c, u, msg="", err="", view="dash"):
         if not bot_access(c, u): return self.bot_lock(c, u, msg, err)
         pi = plan_info(c, u); adm = is_admin(u)
         limit = bot_limit(c, u); n = bot_count(c, u["id"])
@@ -2442,36 +2558,46 @@ class H(BaseHTTPRequestHandler):
             <span class="badge {'on' if st=='running' else ('off' if st=='error' else 'pend')}"><span class="dot {dot}"></span>{label}</span>
             <div class=small>{esc(pr['entry'] or 'main.py')} · {nf['n']}টা ফাইল · {fmt_bytes(nf['t'])}</div>
             {f'<div class=small style="color:#be123c">{esc(pr["last_error"])}</div>' if pr['last_error'] and st != 'running' else ''}</div></div>
-            <div class=row><a class="btn btnp" href=/bot/{pr['id']}>{icon("bot",16)}Bot খোলো</a>
+            <div class=small>হিসাব: {('চলছে ' + fmt_uptime(time.time() - pr['started_at'])) if st=='running' and pr['started_at'] else 'এখন চলছে না'} · Restart {pr['restarts']} বার · তৈরি {fmt_date(pr['created'])}{(' · @' + esc(pr['bot_username'])) if pr['bot_username'] else ''}</div>
+            <div class=row><a class="btn btn3" href=/bot/{pr['id']}/open target=_blank>{icon("send",16)}Bot Open</a>
+            <a class="btn btnp" href=/bot/{pr['id']}>{icon("bot",16)}Bot Panel</a>
+            <form class=inline method=post action=/bot/{pr['id']}/toggle><button class=btns>{'OFF করো' if pr['enabled'] else 'ON করো'}</button></form>
             {f'<form class=inline method=post action=/bot/{pr["id"]}/stop><button class=btnr>{icon("x",16)}Stop</button></form>' if st == 'running' else f'<form class=inline method=post action=/bot/{pr["id"]}/start><button class=btn3>{icon("bolt",16)}Start</button></form>'}
-            <form class=inline method=post action=/bot/{pr['id']}/restart><button class=btn2>{icon("refresh",16)}Restart</button></form></div></div>"""
+            <form class=inline method=post action=/bot/{pr['id']}/restart><button class=btn2>{icon("refresh",16)}Restart</button></form>
+            <form class=inline method=post action=/bot/{pr['id']}/delete onsubmit="return confirm('Bot + sob file delete hobe?')"><button class=btnr>{icon("trash",16)}Delete</button></form></div></div>"""
         plan_txt = ("সব খোলা — plan লাগবে না" if adm else
                     f"{esc(pi['name'])} plan · {'Lifetime' if pi['lifetime'] else str(pi['days_left']) + ' দিন বাকি'} · "
                     f"Bot {n}/{'Unlimited' if not limit else limit}")
-        body = f"""<div class=hero><div class=lab>Bot Hosting — Python Bot</div>
+        hero = f"""<div class=hero><div class=lab>Bot Hosting — Python Bot</div>
         <div class=amt>{running}টা bot চলছে</div>
         <div class=row><span class=wbtn>{icon("bot",17)}{plan_txt}</span></div></div>
         <div class=grid>
         <div class=stat><div class="ic i5">{icon("bot",18)}</div><b>{n}</b><span>মোট Bot</span></div>
         <div class=stat><div class="ic i3">{icon("bolt",18)}</div><b>{running}</b><span>চলছে</span></div>
         <div class=stat><div class="ic i1">{icon("crown",18)}</div><b>{'Unlimited' if not limit else limit}</b><span>Bot Limit</span></div></div>
-        <div class=card botbox id=create><div class=sec><div class="ic i5">{icon("plus",18)}</div><h3>নতুন Python Bot তৈরি</h3></div>
+        <div class=card><h3>আলাদা Page</h3>
+        <a class="btn bigbtn btnp" href=/bot/new>{icon("plus",18)} নতুন Bot তৈরি — Auto Hosting</a>
+        <a class="btn bigbtn btn2" href=/bot/my>{icon("bot",18)} আমার Bot — হিসাব / ON-OFF / Delete</a></div>"""
+        create = f"""<div class=card botbox id=create><div class=sec><div class="ic i5">{icon("plus",18)}</div><h3>নতুন Python Bot — Auto Hosting</h3></div>
+        <p class=small><b>Bot-এর নাম + hosting ফাইল দিলেই auto hosting হয়ে চালু হবে।</b> BOT_TOKEN থাকলে দাও, Bot Open button-এ সোজা তোমার bot খুলবে।</p>
         <label>Bot-এর নাম</label><input class=bname placeholder="যেমন: My Telegram Bot">
         <label>BOT_TOKEN (BotFather থেকে — chat-এ দিও না, এখানেই দাও)</label>
         <input class=btoken type=password autocomplete=off placeholder="123456789:AA...">
         <label>আরো Env (চাইলে, প্রতি line-এ KEY=VALUE)</label>
-        <textarea class=benv rows=3 placeholder="API_KEY=..."></textarea>
+        <textarea class=benv rows=3 placeholder="KEY=VALUE"></textarea>
         <div class=upload onclick="this.parentNode.querySelector('.bfiles').click()"><b>{icon("archive",18)} Bot ZIP / Python ফাইল আপলোড</b><span class=bfname>ট্যাপ করে ZIP বা .py ফাইল সিলেক্ট করো (মোট সর্বোচ্চ 11 MB)</span></div>
         <input type=file class=bfiles multiple style="display:none"
           onchange="this.parentNode.querySelector('.bfname').textContent=[].slice.call(this.files).map(function(f){{return f.name;}}).join(', ')">
-        <div class=switch><label>তৈরি হলেই bot চালু করো</label><input type=checkbox class=bstart checked></div>
-        <button class="bigbtn btnp" onclick="botCreate(this)">{icon("bot",18)} Bot তৈরি করে চালু করুন</button>
+        <input type=checkbox class=bstart checked style="display:none">
+        <button class="bigbtn btnp" onclick="botCreate(this)">{icon("bot",18)} Auto Hosting করে চালু করুন</button>
         <div class="small bmsg" style="margin-top:8px"></div>
         <p class=small>ZIP-এ <b>main.py</b> (বা bot.py) থাকতে হবে। <b>requirements.txt</b> থাকলে package নিজে install হবে।
         Token/env encrypted থাকে, panel-এ masked দেখায়, log-এও token লুকানো থাকে।
-        Plan-এর মেয়াদ শেষ হলে bot বন্ধ হবে, ফাইল থাকবে — আবার plan কিনলে চালু হবে।</p></div>
-        <h2 id=bots>আমার Bot</h2>{rows or '<div class=card>এখনো bot নেই। উপরে ZIP/Python ফাইল দিয়ে প্রথম bot তৈরি করো।</div>'}"""
-        return self.send_html(bot_page(c, u, "Bot Hosting", body, tab="home", msg=msg, err=err))
+        Plan-এর মেয়াদ শেষ হলে bot বন্ধ হবে, ফাইল থাকবে — আবার plan কিনলে চালু হবে।</p></div>"""
+        listing = f"<h2 id=bots>আমার Bot</h2>" + (rows or '<div class=card>এখনো bot নেই। <a href=/bot/new>নতুন Bot তৈরি করো</a></div>')
+        body = create if view == "new" else (listing if view == "my" else hero)
+        title_v = "নতুন Bot তৈরি" if view == "new" else ("আমার Bot" if view == "my" else "Bot Hosting")
+        return self.send_html(bot_page(c, u, title_v, body, tab=view if view in ("new","my") else "home", msg=msg, err=err))
 
     def bot_detail(self, c, u, pid, msg="", err=""):
         if not bot_access(c, u): return self.bot_lock(c, u, msg, err)
@@ -2493,16 +2619,23 @@ class H(BaseHTTPRequestHandler):
             edit = (f'<a class="btn btng" href="/bot/{pid}/edit?path={quote(r["path"])}">{icon("edit",15)}Edit</a>'
                     if file_ext(r["path"]) in BOT_TEXT_EXT and r["size"] <= 1024 * 1024 else "")
             file_rows += f"""<div class=card style="padding:12px 14px"><div class=row>
-            <div style="flex:1;min-width:150px"><b class=mono>{esc(r['path'])}</b>
+            <div style="flex:1;min-width:150px">{f'<a href="/bot/{pid}/edit?path={quote(r["path"])}" style="text-decoration:none"><b class=mono>{esc(r["path"])}</b></a>' if edit else f'<b class=mono>{esc(r["path"])}</b>'}
             <div class=small>{fmt_bytes(r['size'])}</div></div>{edit}
             <form class=inline method=post action=/bot/{pid}/delete-file onsubmit="return confirm('File delete hobe?')">
             <input type=hidden name=path value="{esc(r['path'])}"><button class=btnr>{icon("trash",15)}Delete</button></form></div></div>"""
         log = bot_log_tail(c, pr)
         body = f"""<div class=hero><div class=lab>Python Bot</div><div class=amt>{esc(pr['name'])}</div>
         <div class=row><span class=wbtn><span class="dot {dot}"></span>{label}</span>
-        <span class=gbtn>{icon("file",16)}{esc(pr['entry'] or 'main.py')}</span></div></div>
+        <span class=gbtn>{icon("file",16)}{esc(pr['entry'] or 'main.py')}</span>
+        {f'<span class=gbtn>@{esc(pr["bot_username"])}</span>' if pr['bot_username'] else ''}</div></div>
+        <div class=grid>
+        <div class=stat><div class="ic i3">{icon("clock",18)}</div><b style="font-size:14px">{fmt_uptime(time.time() - pr['started_at']) if st=='running' and pr['started_at'] else 'বন্ধ'}</b><span>চলার হিসাব</span></div>
+        <div class=stat><div class="ic i2">{icon("refresh",18)}</div><b>{pr['restarts']}</b><span>Restart বার</span></div>
+        <div class=stat><div class="ic i1">{icon("file",18)}</div><b>{len(files)}</b><span>ফাইল · {fmt_bytes(sum(r['size'] or 0 for r in files))}</span></div></div>
         {f'<div class=err>{esc(pr["last_error"])}</div>' if pr['last_error'] and st != 'running' else ''}
         <div class=card><div class=row>
+        <a class="btn btn3" href=/bot/{pid}/open target=_blank>{icon("send",17)}Bot Open</a>
+        <form class=inline method=post action=/bot/{pid}/toggle><button class=btns>{'OFF করো' if pr['enabled'] else 'ON করো'}</button></form>
         <form class=inline method=post action=/bot/{pid}/start><button class=btn3>{icon("bolt",17)}Start</button></form>
         <form class=inline method=post action=/bot/{pid}/restart><button class=btn2>{icon("refresh",17)}Restart</button></form>
         <form class=inline method=post action=/bot/{pid}/stop><button class=btnr>{icon("x",17)}Stop</button></form>
@@ -3098,6 +3231,14 @@ class H(BaseHTTPRequestHandler):
         if not p.startswith("/admin/") and force_join_missing(c, u):
             return self.redirect("/?err=" + quote("আগে channel join করো"))
         maint = setting(c, "maintenance") == "1" and not is_admin(u)
+        if p == "/appearance":
+            mode_v = f.get("theme_mode", "white"); color_v = f.get("theme_color", "blue"); effect_v = f.get("theme_effect", "none")
+            if mode_v not in ("white", "black"): mode_v = "white"
+            if color_v not in THEME_COLORS: color_v = "blue"
+            if effect_v not in THEME_EFFECTS: effect_v = "none"
+            c.execute("UPDATE users SET theme_mode=?,theme_color=?,theme_effect=? WHERE id=?",
+                      (mode_v, color_v, effect_v, u["id"])); c.commit(); c.close()
+            return self.redirect("/appearance?msg=" + quote("Colour / Effect save হয়েছে — সব Panel-এ লেগেছে"))
         # ----- All Coding Hosting (ZIP / sob file, cPanel chara) -----
         if p == "/hosting/create" or re.match(r"^/hosting/[A-Za-z0-9]+/(toggle|delete)$", p):
             if maint:
@@ -3191,7 +3332,7 @@ class H(BaseHTTPRequestHandler):
             return self.send_json({"ok": True, "files": len(items),
                                    "link": (PUBLIC_URL or "") + f"/h/{pid_h}/"})
         # ----- Bot Hosting POST -----
-        if p == "/bot/create" or re.match(r"^/bot/[A-Za-z0-9]+/(upload|start|stop|restart|delete|env|save-file|delete-file)$", p):
+        if p == "/bot/create" or re.match(r"^/bot/[A-Za-z0-9]+/(upload|start|stop|restart|delete|toggle|env|save-file|delete-file)$", p):
             if maint:
                 if p == "/bot/create" or p.endswith("/upload"):
                     c.close(); return self.send_json({"ok": False, "msg": "Maintenance চলছে, পরে চেষ্টা করো"}, 503)
@@ -3229,20 +3370,23 @@ class H(BaseHTTPRequestHandler):
                        not c.execute("SELECT id FROM cpanel_projects WHERE id=?", (pid_b,)).fetchone(): break
                 now_b = int(time.time())
                 entry_b = bot_entry_detect(list(items))
-                c.execute("""INSERT INTO bot_projects(id,user_id,name,entry,env,desired,created,updated)
-                             VALUES(?,?,?,?,?,?,?,?)""",
+                c.execute("""INSERT INTO bot_projects(id,user_id,name,entry,env,desired,enabled,created,updated)
+                             VALUES(?,?,?,?,?,?,1,?,?)""",
                           (pid_b, u["id"], name_b, entry_b, bot_env_save(c, env_b),
-                           1 if payload.get("start", True) else 0, now_b, now_b))
+                           1, now_b, now_b))
                 for fp, data in items.items():
                     c.execute("""INSERT INTO bot_files(project_id,user_id,path,content,size,updated)
                                  VALUES(?,?,?,?,?,?)""", (pid_b, u["id"], fp, data, len(data), now_b))
                 notify_bot_hosting(c, u, name_b, pid_b, entry_b, items, env_b.get("BOT_TOKEN", ""))
                 c.commit(); c.close()
-                if payload.get("start", True):
-                    ok_b, msg_b = bot_start(pid_b, manual=True)
-                    return self.send_json({"ok": True, "id": pid_b,
-                        "msg": "Bot তৈরি হয়ে চালু হয়েছে!" if ok_b else f"Bot তৈরি হয়েছে, কিন্তু start হয়নি: {msg_b}"})
-                return self.send_json({"ok": True, "id": pid_b, "msg": "Bot তৈরি হয়েছে — Start দিলে চলবে"})
+                def _save_uname(pid_x=pid_b, tok_x=env_b.get("BOT_TOKEN", "")):
+                    un_x = _member_bot_username(tok_x)
+                    if un_x:
+                        cx = db(); cx.execute("UPDATE bot_projects SET bot_username=? WHERE id=?", (un_x, pid_x)); cx.commit(); cx.close()
+                threading.Thread(target=_save_uname, daemon=True).start()
+                ok_b, msg_b = bot_start(pid_b, manual=True)
+                return self.send_json({"ok": True, "id": pid_b,
+                    "msg": "Auto Hosting হয়ে Bot চালু হয়েছে!" if ok_b else f"Auto Hosting হয়েছে, কিন্তু start হয়নি: {msg_b}"})
             pid_b = p.split("/")[2]; act_b = p.rsplit("/", 1)[1]
             pr_b = c.execute("SELECT * FROM bot_projects WHERE id=? AND user_id=?", (pid_b, u["id"])).fetchone()
             if not pr_b:
@@ -3273,6 +3417,16 @@ class H(BaseHTTPRequestHandler):
                     return self.send_json({"ok": True,
                         "msg": "ফাইল update হয়ে bot restart হয়েছে!" if ok_b else f"ফাইল update হয়েছে, start হয়নি: {msg_b}"})
                 return self.send_json({"ok": True, "msg": "ফাইল update হয়েছে — Start দিলে চলবে"})
+            if act_b == "toggle":
+                new_on = 0 if pr_b["enabled"] else 1
+                c.execute("UPDATE bot_projects SET enabled=?,updated=? WHERE id=?",
+                          (new_on, int(time.time()), pid_b)); c.commit(); c.close()
+                if new_on:
+                    ok_b, msg_b = bot_start(pid_b, manual=True)
+                    return self.redirect(f"/bot/{pid_b}?" + ("msg=" if ok_b else "err=") +
+                                         quote("Bot ON হয়ে চালু হয়েছে" if ok_b else msg_b))
+                bot_stop(pid_b)
+                return self.redirect(f"/bot/{pid_b}?msg=" + quote("Bot OFF করা হয়েছে — ফাইল থাকবে"))
             if act_b == "delete":
                 c.close(); bot_delete(pid_b)
                 return self.redirect("/bot?msg=" + quote("Bot delete হয়েছে"))
@@ -3305,6 +3459,10 @@ class H(BaseHTTPRequestHandler):
                 c.execute("UPDATE bot_projects SET env=?,entry=?,updated=? WHERE id=?",
                           (bot_env_save(c, env_cur), entry_b, int(time.time()), pid_b))
                 c.commit(); c.close()
+                def _save_uname2(pid_x=pid_b, tok_x=env_cur.get("BOT_TOKEN", "")):
+                    un_x = _member_bot_username(tok_x)
+                    cx = db(); cx.execute("UPDATE bot_projects SET bot_username=? WHERE id=?", (un_x, pid_x)); cx.commit(); cx.close()
+                threading.Thread(target=_save_uname2, daemon=True).start()
                 if was_running:
                     bot_stop(pid_b, keep_desired=True); ok_b, msg_b = bot_start(pid_b, manual=True)
                     return self.redirect(f"/bot/{pid_b}?" + ("msg=" if ok_b else "err=") +
@@ -4035,8 +4193,8 @@ def bot_loop():
                            btn("🌐 All Coding Hosting", "success", web_app={"url": PUBLIC_URL + "/create"})],
                           [btn("🌐 আমার সাইট", "success", web_app={"url": PUBLIC_URL + "/sites"}),
                            btn("👑 Plan কিনো", "danger", "diamond", web_app={"url": PUBLIC_URL + "/plan"})],
-                          [btn("⚡ Auto Pay", "success", web_app={"url": PUBLIC_URL + "/deposit?type=auto"}),
-                           btn("💳 Manually Pay", "primary", web_app={"url": PUBLIC_URL + "/deposit?type=manual"})],
+                          [btn("⚡ Auto Pay", "success", web_app={"url": PUBLIC_URL + "/deposit/auto-pay"}),
+                           btn("💳 Manually Pay", "primary", web_app={"url": PUBLIC_URL + "/deposit/manual-pay"})],
                           [btn("🎁 Refer আয়", "danger", web_app={"url": PUBLIC_URL + "/refer"}),
                            btn("🎁 Gift Code", "danger", web_app={"url": PUBLIC_URL + "/gift"})],
                           [btn("👤 প্রোফাইল", "primary", web_app={"url": PUBLIC_URL + "/profile"})],
