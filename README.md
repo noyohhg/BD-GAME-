@@ -116,3 +116,22 @@ plain emoji button diye auto fallback, message atke thakbe na.
 - Bot Hosting সবসময় mini app-এর মধ্যে আলাদা নতুন page-এ খুলবে, সব bot
   hosting ওইখানেই। Member panel-এ (member/cPanel/Bot Hosting page) Admin
   Panel-এর কোনো link/button নেই — Admin Panel শুধু বটে `/admin` দিয়ে খুলবে।
+
+**Welcome + Home button + Gift Code + Admin full control (update):**
+- Bot Hosting page খুললেই **welcome message** আসবে, বের হওয়ার জন্য
+  **Member Panel / Home** বাটন থাকবে। cPanel page-এও একই। Home-এও welcome card।
+  সব welcome লেখা Admin Panel → **Welcome / Site Setting** থেকে set করা যায়।
+- Home-এ AutoPay-এর মতো সামনে সব দরকারি রঙিন button: **Bot Hosting,
+  Site Hosting, cPanel, Plan, Auto Pay, Manually Pay, Gift Code, Refer,
+  আমার সাইট, প্রোফাইল**। কোনটা দেখাবে Admin Panel থেকে ON/OFF করা যায়।
+- **Gift Code:** Admin Panel → **Gift Code** থেকে code তৈরি (নিজের code বা
+  auto), ব্যালেন্স (৳) আর/বা plan, কয়জন ব্যবহার করতে পারবে (0 = Unlimited),
+  মেয়াদ দিন, ON/OFF/delete, Copy Code, redeem history। Member **Gift Code**
+  button/page (`/gift`, বটে `/gift` command) থেকে redeem করবে — এক ID এক
+  code একবারই, limit শেষ হলে চলবে না, redeem হলেই Admin-এর বটে message।
+- **Admin full control:** সব Site/cPanel/Bot-এ ON/OFF + delete, সব একসাথে
+  OFF/ON, bot Start/Stop/Restart/Log/Coding ZIP, site HTML/ZIP download,
+  owner নাম/Telegram ID দেখা। Global **Site Hosting / cPanel / Bot Hosting /
+  Gift Code** OFF করলে member-এর বন্ধ, Admin-এর নিজের সব খোলা থাকবে।
+- **Admin ID থেকে টাকা কাটবে না:** Admin plan কিনলে balance কাটবে না,
+  Admin balance cut/set-কম করাও বন্ধ।

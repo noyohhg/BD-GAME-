@@ -33,6 +33,16 @@ hoy na, code-e token thakleo muche dewa hoy.
 Bot Hosting notun alada page-ei khule, sob bot hosting okhanei. Member
 panel-e (member/cPanel/Bot Hosting page) Admin Panel-er kono link/button
 nai — Admin Panel shudhu bot-e /admin command diye khule.
+Bot Hosting/cPanel page-e welcome message + Member Panel/Home button thake
+(Admin Panel > Site Setting theke welcome lekha set kora jay).
+Home-e AutoPay-er moto samne sob dorkari button (Bot Hosting, Site Hosting,
+cPanel, Plan, Deposit, Gift Code, Refer) — konta dekhabe Admin set kore.
+Gift Code: Admin Panel theke code banano jay (balance and/or plan, max use,
+meyad), member /gift page-e code diye redeem kore, ek ID ekbar-i parbe.
+Admin Panel-e sob site/cPanel/bot full control: ON/OFF, sob OFF/ON, bot
+Start/Stop/Restart/Log/ZIP, site coding download, delete. Global Site
+Hosting/cPanel/Bot Hosting/Gift OFF korle member-er ta bondho, Admin-er
+nijer sob khola thake ebong Admin ID theke plan kinle taka kate na.
 """
 import os, sqlite3, hashlib, hmac, secrets, base64, json, time, re, html as htmlmod, math, contextvars, mimetypes, io, zipfile
 import threading, urllib.request, urllib.error, subprocess, signal, shutil, sys
@@ -68,6 +78,12 @@ DEFAULTS = {
     "force_join_on": "1", "bot_username": "", "bot_hosting_on": "1",
     "notify_site_on": "1", "notify_bot_on": "1", "notify_bot_code_on": "1",
     "notify_self_on": "1", "notify_chat_id": "",
+    "bot_welcome": "Welcome to Bot Hosting! এখানে তোমার সব Python Bot hosting হবে। বের হতে চান Member Panel / Home চাপ দিন।",
+    "cpanel_welcome": "Welcome to cPanel! এখানে বড় সাইটের File Manager সব হবে। বের হতে চান Member Panel / Home চাপ দিন।",
+    "gift_on": "1", "site_hosting_on": "1", "cpanel_on": "1",
+    "home_btn_bot": "1", "home_btn_site": "1", "home_btn_cpanel": "1",
+    "home_btn_plan": "1", "home_btn_deposit": "1", "home_btn_gift": "1",
+    "home_btn_refer": "1", "home_btn_sites": "1",
 }
 
 def db():
@@ -140,6 +156,12 @@ def db():
         last_error TEXT DEFAULT '',created INT,updated INT)""")
     c.execute("""CREATE TABLE IF NOT EXISTS bot_files(id INTEGER PRIMARY KEY,project_id TEXT,user_id INT,
         path TEXT,content BLOB,size INT DEFAULT 0,updated INT,UNIQUE(project_id,path))""")
+    c.execute("""CREATE TABLE IF NOT EXISTS gift_codes(id INTEGER PRIMARY KEY,code TEXT UNIQUE,
+        amount REAL DEFAULT 0,plan_id INT,max_use INT DEFAULT 1,used INT DEFAULT 0,
+        enabled INT DEFAULT 1,expires INT DEFAULT 0,note TEXT DEFAULT '',created INT)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS gift_redemptions(id INTEGER PRIMARY KEY,gift_id INT,
+        user_id INT,amount REAL DEFAULT 0,plan_name TEXT DEFAULT '',created INT,
+        UNIQUE(gift_id,user_id))""")
     if not c.execute("SELECT v FROM settings WHERE k='bot_backfill_v1'").fetchone():
         c.execute("""UPDATE users SET plan_bot=COALESCE((SELECT bot FROM plans WHERE plans.id=users.plan_id),0),
                      plan_bot_limit=COALESCE((SELECT bot_limit FROM plans WHERE plans.id=users.plan_id),0)
@@ -482,6 +504,24 @@ def plan_info(c, u):
             "cpanel": cp and active, "storage_mb": st,
             "bot": bt and active, "bot_limit": bl}
 
+def gen_gift_code(c):
+    while True:
+        code = "GIFT-" + "-".join(secrets.token_hex(2).upper() for _ in range(3))
+        if not c.execute("SELECT id FROM gift_codes WHERE code=?", (code,)).fetchone():
+            return code
+
+def apply_plan(c, usr, pl):
+    """Plan bosay (meyad thakle din jog). Return (until,). Taka kata ekhane hoy na."""
+    now = int(time.time())
+    base = max(now, usr["plan_until"] or 0) if plan_info(c, usr)["active"] and usr["plan_until"] else now
+    until = 0 if not pl["days"] else base + int(pl["days"]) * 86400
+    c.execute("""UPDATE users SET plan_id=?,plan_name=?,plan_until=?,plan_sites=?,
+                 plan_cpanel=?,plan_storage_mb=?,plan_bot=?,plan_bot_limit=? WHERE id=?""",
+              (pl["id"], pl["name"], until, pl["site_limit"],
+               int(pl["cpanel"] or 0), int(pl["storage_mb"] or 0),
+               int(pl["bot"] or 0), int(pl["bot_limit"] or 0), usr["id"]))
+    return until
+
 def fmt_date(ts):
     return time.strftime("%d %b %Y", time.localtime(ts)) if ts else "Lifetime"
 
@@ -577,6 +617,13 @@ label{font-size:13.5px;font-weight:600;color:#33456e}.switch{display:flex;justif
 .pfeat{display:flex;gap:8px;align-items:center;font-size:14px;margin:6px 0;color:#33456e}.pfeat svg{color:#00a86b;flex:none}
 .progress{height:9px;background:#e6edfb;border-radius:99px;overflow:hidden;margin:8px 0}
 .progress i{display:block;height:100%;background:linear-gradient(90deg,#ffd23e,#f5a623);border-radius:99px}
+.shortcuts{display:grid;grid-template-columns:repeat(4,1fr);gap:9px;margin:12px 0}
+.shortcuts a{background:#fff;border:1px solid #e3ebff;border-radius:17px;padding:13px 5px;text-align:center;text-decoration:none;color:#12244d;font-weight:700;font-size:12px;box-shadow:0 4px 16px rgba(20,50,120,.06);line-height:1.3}
+.shortcuts i{width:40px;height:40px;border-radius:13px;display:grid;place-items:center;margin:0 auto 7px;font-style:normal;color:#fff}
+.shortcuts small{display:block;color:#be123c;font-size:10.5px;font-weight:700}
+.welcomecard{background:linear-gradient(120deg,#fff7ed,#fdf2f8);border:1.5px solid #fcd34d;border-radius:20px;padding:15px 17px;margin:12px 0;box-shadow:0 4px 18px rgba(245,166,35,.16)}
+.welcomecard b{font-size:16px}.welcomecard p{margin:5px 0 0;color:#5b6b8c;font-size:13.5px;line-height:1.55}
+@media(max-width:430px){.shortcuts{grid-template-columns:repeat(4,1fr);gap:7px}.shortcuts a{font-size:11px;padding:11px 2px}}
 .refcode{border:1.5px dashed #7c3aed;background:#f5f0ff;color:#5b21b6;border-radius:15px;padding:14px;margin:8px 0;text-align:center;font-size:17px;font-weight:700;word-break:break-all}
 .joinrow{display:flex;align-items:center;gap:12px;background:#fff;border:1.5px solid #d7e2f7;border-radius:17px;padding:14px;margin:10px 0;box-shadow:0 4px 16px rgba(20,50,120,.06)}
 .joinrow .ic{width:42px;height:42px;border-radius:13px;display:grid;place-items:center;color:#fff;flex:none}
@@ -600,7 +647,8 @@ def page(c, title, body, u=None, active="home", admin=False, msg="", err=""):
                   ("/cpanel", "server", "i3", "cPanel — বড় সাইট", "cpanel"),
                   ("/bot", "bot", "i5", "Bot Hosting — Python Bot", "bot"),
                   ("/plan", "crown", "i1", "Plan", "plan"),
-                  ("/refer", "gift", "i5", "Refer / আয় করো", "refer"),
+                  ("/gift", "gift", "i5", "Gift Code", "gift"),
+                  ("/refer", "gift", "i1", "Refer / আয় করো", "refer"),
                   ("/deposit", "wallet", "i4", "ডিপোজিট", "deposit"), ("/profile", "user", "i6", "প্রোফাইল", "profile")]
     drawer_links = "".join(
         f'<a class="{"act" if active==k else ""}" href="{h}"><i class={cls}>{icon(i,18)}</i>{t}</a>'
@@ -733,12 +781,13 @@ ADMIN_MENU = [
               ("sites", "globe", "i2", "সব Sites"), ("cpanel", "server", "i3", "cPanel Sites"),
               ("bots", "bot", "i5", "Bot Hosting")]),
     ("PLAN", [("plans", "crown", "i1", "Plans"), ("plan-sales", "sales", "i4", "Plan Sales")]),
-    ("REFER", [("refer", "gift", "i5", "Refer Setting")]),
+    ("REFER / GIFT", [("refer", "gift", "i5", "Refer Setting"),
+                      ("gift", "gift", "i1", "Gift Code")]),
     ("DEPOSIT", [("deposits", "banknote", "i5", "Deposits"), ("auto-deposit", "bolt", "i3", "Auto Deposit"),
                  ("manual-deposit", "card", "i4", "Manual Deposit")]),
     ("SYSTEM", [("notify", "megaphone", "i4", "Hosting Notice"),
                 ("force-join", "megaphone", "i5", "Force Join Channel"),
-                ("settings", "sliders", "i6", "Site Setting"), ("bot", "bot", "i2", "Mini Bot")]),
+                ("settings", "sliders", "i6", "Welcome / Site Setting"), ("bot", "bot", "i2", "Mini Bot")]),
 ]
 ADMIN_TITLES = {k: t for _, items in ADMIN_MENU for k, _, _, t in items}
 
@@ -789,6 +838,19 @@ CPANEL_CSS = ADMIN_CSS + """
 @media(max-width:430px){.grid2{grid-template-columns:1fr}}
 """
 
+def welcome_banner(c, u, kind):
+    if kind == "bot":
+        txt, grad, bord, btncls, label = setting(c,"bot_welcome"), "linear-gradient(120deg,#fdf2f8,#eef2ff)", "#f9a8d4", "btnp", "Bot Hosting"
+    else:
+        txt, grad, bord, btncls, label = setting(c,"cpanel_welcome"), "linear-gradient(120deg,#ecfdf5,#eff6ff)", "#6ee7b7", "btn3", "cPanel"
+    nm = esc(", " + (u["name"] or "Member")) if u else ""
+    return (f'<div class=card style="background:{grad};border-color:{bord}">'
+            f'<b>Welcome{nm} — {label}</b>'
+            f'<p class=small style="color:#33456e;font-size:13.5px;margin:6px 0 10px">{esc(txt)}</p>'
+            f'<div class=row><a class="btn {btncls}" href="/">{icon("home",16)}Member Panel</a>'
+            f'<a class="btn btn2" href="/">{icon("home",16)}Home</a>'
+            f'<a class="btn btng" href=/plan>{icon("crown",16)}Plan</a></div></div>')
+
 def cpanel_page(c, u, title, body, tab="home", msg="", err="", pid=""):
     """cPanel সম্পূর্ণ আলাদা page: সাদা design, side menu, member bottom nav / Admin menu নেই।
     File Manager-ও এই আলাদা page-এর ভিতরেই চলবে।"""
@@ -834,7 +896,7 @@ def cpanel_page(c, u, title, body, tab="home", msg="", err="", pid=""):
 <div class=small>{esc(uname + " · " if uname else "")}ID: {esc(u["telegram_id"] or u["id"]) if u else ""}</div></div></div>{menu}</aside>
 <div class=amain><div class=atop><button class=menuBtn onclick="toggleSide(1)">{icon("menu",20)}</button>
 <h1>{esc(title)}</h1><span class=abadge style="background:linear-gradient(90deg,#00c853,#047857)">cPanel</span></div>
-<div class=acontent>{f'<div class=ok>{esc(msg)}</div>' if msg else ''}{f'<div class=err>{esc(err)}</div>' if err else ''}{body}</div></div>
+<div class=acontent>{welcome_banner(c,u,"cpanel")}{f'<div class=ok>{esc(msg)}</div>' if msg else ''}{f'<div class=err>{esc(err)}</div>' if err else ''}{body}</div></div>
 <script>{TG_LOGIN_JS}
 function toggleSide(o){{document.getElementById('aside').classList.toggle('open',!!o);
 document.getElementById('scrim').classList.toggle('open',!!o);}}
@@ -909,7 +971,7 @@ def bot_page(c, u, title, body, tab="home", msg="", err="", pid=""):
 <div class=small>{esc(uname + " · " if uname else "")}ID: {esc(u["telegram_id"] or u["id"]) if u else ""}</div></div></div>{menu}</aside>
 <div class=amain><div class=atop><button class=menuBtn onclick="toggleSide(1)">{icon("menu",20)}</button>
 <h1>{esc(title)}</h1><span class=abadge style="background:linear-gradient(90deg,#f43f8e,#c2185b)">Bot Hosting</span></div>
-<div class=acontent>{f'<div class=ok>{esc(msg)}</div>' if msg else ''}{f'<div class=err>{esc(err)}</div>' if err else ''}{body}</div></div>
+<div class=acontent>{welcome_banner(c,u,"bot")}{f'<div class=ok>{esc(msg)}</div>' if msg else ''}{f'<div class=err>{esc(err)}</div>' if err else ''}{body}</div></div>
 <script>{TG_LOGIN_JS}
 function toggleSide(o){{document.getElementById('aside').classList.toggle('open',!!o);
 document.getElementById('scrim').classList.toggle('open',!!o);}}
@@ -1111,8 +1173,10 @@ def file_ext(path):
     base = path.rsplit("/", 1)[-1]
     return base.rsplit(".", 1)[-1].lower() if "." in base else ""
 def cpanel_access(c, u):
-    """Admin sobsomoy; member-er active plan-e cPanel ON thaklei khulbe."""
-    return bool(u) and (is_admin(u) or plan_info(c, u)["cpanel"])
+    """Admin sobsomoy; member-er active plan-e cPanel ON + global ON thaklei khulbe."""
+    if not u: return False
+    if is_admin(u): return True
+    return setting(c, "cpanel_on") == "1" and plan_info(c, u)["cpanel"]
 def cpanel_storage_limit(c, u):
     """Byte-e limit, 0 = Unlimited (Admin / storage 0 deya plan)."""
     if is_admin(u): return 0
@@ -1660,7 +1724,7 @@ class H(BaseHTTPRequestHandler):
         msg, err = q.get("msg", ""), q.get("err", "")
         if u and u["banned"] and not is_admin(u) and not p.startswith(("/s/", "/h/")):
             return self.send_html(gate_html(c, "আইডি ব্যান করা হয়েছে। সাপোর্টে যোগাযোগ করো।"), 403)
-        if u and p in ("/", "/sites", "/create", "/deposit", "/profile", "/plan", "/refer", "/cpanel", "/bot") or \
+        if u and p in ("/", "/sites", "/create", "/deposit", "/profile", "/plan", "/refer", "/gift", "/cpanel", "/bot") or \
            (u and (p.startswith(("/edit/", "/cpanel/", "/bot/")) or p.startswith("/deposit/verify/"))):
             missing = force_join_missing(c, u, fresh=q.get("recheck") == "1")
             if missing: return self.join_gate(c, u, missing)
@@ -1681,9 +1745,11 @@ class H(BaseHTTPRequestHandler):
                                    "bots_running": bots_running})
         if p.startswith("/s/"):
             sid = p[3:].strip("/")
-            r = c.execute("""SELECT s.* FROM sites s JOIN users u ON u.id=s.user_id
+            r = c.execute("""SELECT s.*,u.telegram_id owner_tg FROM sites s JOIN users u ON u.id=s.user_id
                              WHERE s.id=? AND s.enabled=1 AND u.banned=0""", (sid,)).fetchone()
             if not r: return self.send_html(gate_html(c, "লিংক পাওয়া যায়নি / বন্ধ আছে।"), 404)
+            if setting(c, "site_hosting_on") != "1" and str(r["owner_tg"] or "") != str(ADMIN_TG_ID):
+                return self.send_html(gate_html(c, "Site Hosting এখন Admin বন্ধ রেখেছে।"), 403)
             if not self.rate_ok("site", 300): return self.send_html("429", 429)
             c.execute("UPDATE sites SET views=views+1 WHERE id=?", (sid,)); c.commit()
             # Mini-bot-er moto shudhu loader: view-source-e member-er coding nai.
@@ -1708,7 +1774,8 @@ class H(BaseHTTPRequestHandler):
             kind = proj["kind"] or "cpanel"
             # All-coding hosting-e cPanel lage na, active plan-i jothesto.
             allowed = cpanel_access(c, owner) if kind == "cpanel" else \
-                (str(owner["telegram_id"]) == str(ADMIN_TG_ID) or plan_info(c, owner)["active"])
+                (str(owner["telegram_id"]) == str(ADMIN_TG_ID) or
+                 (setting(c, "site_hosting_on") == "1" and plan_info(c, owner)["active"]))
             if not allowed:
                 return self.send_html(gate_html(c, "এই সাইটের plan-এর মেয়াদ শেষ / hosting বন্ধ আছে।"), 403)
             if not self.rate_ok("site", 600): return self.send_html("429", 429)
@@ -1759,8 +1826,8 @@ class H(BaseHTTPRequestHandler):
                 {"zip","rar","7z","tar","gz","doc","docx","xls","xlsx","ppt","pptx","odt","apk","bin"} else ""
             c.close(); return self.send_bytes(data, ctype, cache=60, download_name=dl)
         if p == "/logout": return self.redirect("/", "token=; Path=/; Max-Age=0; SameSite=Lax")
-        if not u and (p in ("/", "/sites", "/create", "/deposit", "/profile", "/plan", "/refer", "/admin", "/cpanel", "/bot")
-                      or p.startswith(("/edit/", "/cpanel/", "/bot/")) or p.startswith("/deposit/verify/")):
+        if not u and (p in ("/", "/sites", "/create", "/deposit", "/profile", "/plan", "/refer", "/gift", "/admin", "/cpanel", "/bot")
+                      or p.startswith(("/edit/", "/cpanel/", "/bot/", "/admin/")) or p.startswith("/deposit/verify/")):
             # Telegram chara Chrome-e panel khulbe na, coding-o jabe na.
             return self.need_login(c)
         if p == "/":
@@ -1800,19 +1867,60 @@ class H(BaseHTTPRequestHandler):
                 create_card = f"""<div class=plancard hot><div class=pname>{icon("crown",18)}Hosting করতে Plan লাগবে</div>
             <p class=small style="color:#5b6b8c">{'তোমার plan-এর মেয়াদ শেষ।' if pi['name'] else 'এখনো কোনো plan কেনা হয়নি।'} Plan কিনলেই সব coding hosting করে নিজের লিংক বানাতে পারবে।</p>
             <a class="btn bigbtn" href=/plan>{icon("crown",18)} Plan দেখো ও কিনো</a></div>"""
-            body = f"""<div class=hero><div class=lab>আমার ব্যালেন্স</div><div class=amt>{money(u['balance'])}</div>
-            <div class=row><a class=wbtn href=/deposit>{icon("plus",17)}ডিপোজিট</a><a class=gbtn href=/plan>{icon("crown",17)}Plan</a></div></div>
+            home_btns = [
+                ("home_btn_bot", "/bot", "bot", "i5", "Bot Hosting", not (adm or pi["bot"])),
+                ("home_btn_site", "/create", "globe", "i2", "Site Hosting", not can_host),
+                ("home_btn_cpanel", "/cpanel", "server", "i3", "cPanel", not (adm or pi["cpanel"])),
+                ("home_btn_plan", "/plan", "crown", "i1", "Plan", False),
+                ("home_btn_deposit", "/deposit?type=auto", "bolt", "i3", "Auto Pay", setting(c,"auto_on")!="1"),
+                ("home_btn_deposit", "/deposit?type=manual", "card", "i4", "Manually Pay", setting(c,"manual_on")!="1"),
+                ("home_btn_gift", "/gift", "gift", "i5", "Gift Code", setting(c,"gift_on")!="1"),
+                ("home_btn_refer", "/refer", "share", "i1", "Refer আয়", setting(c,"refer_on")!="1"),
+                ("home_btn_sites", "/sites", "layers", "i6", "আমার সাইট", False),
+                ("home_btn_sites", "/profile", "user", "i6", "প্রোফাইল", False),
+            ]
+            big_cpanel = (f"""<a class="btn bigbtn {'btn3' if (adm or pi['cpanel']) else 'btng'}" href=/cpanel style="margin:11px 0">{icon("server" if (adm or pi['cpanel']) else "lock",19)} {'cPanel খোলো — File Manager' if (adm or pi['cpanel']) else 'cPanel (Lock) — Plan দেখো'}</a>"""
+                 if setting(c,"home_btn_cpanel")=="1" else "")
+            big_bot = (f"""<a class="btn bigbtn {'btnp' if (adm or pi['bot']) else 'btng'}" href=/bot style="margin:11px 0">{icon("bot" if (adm or pi['bot']) else "lock",19)} {'Bot Hosting খোলো — Python Bot' if (adm or pi['bot']) else 'Bot Hosting (Lock) — Plan দেখো'}</a>"""
+                       if setting(c,"home_btn_bot")=="1" else "")
+            shortcuts = '<div class=shortcuts>' + "".join(
+                f'<a href="{h}"><i class={cls}>{icon(ic,20)}</i>{t}'
+                + ('<small>Lock / OFF</small>' if locked else '') + '</a>'
+                for key,h,ic,cls,t,locked in home_btns if setting(c,key)=="1") + '</div>'
+            body = f"""<div class=welcomecard><b>Welcome, {esc(u['name'] or 'Member')}</b>
+            <p>{esc(setting(c,'welcome'))}</p></div>
+            {shortcuts}
+            <div class=hero><div class=lab>আমার ব্যালেন্স</div><div class=amt>{money(u['balance'])}</div>
+            <div class=row><a class=wbtn href=/deposit>{icon("plus",17)}ডিপোজিট</a><a class=gbtn href=/plan>{icon("crown",17)}Plan</a><a class=gbtn href=/gift>{icon("gift",17)}Gift Code</a></div></div>
             <div class=grid>
             <div class=stat><div class="ic i6">{icon("globe",19)}</div><b>{sites['n']}</b><span>মোট সাইট</span></div>
             <div class=stat><div class="ic i2">{icon("eye",19)}</div><b>{sites['v']:,}</b><span>মোট ভিউ</span></div>
             <div class=stat><div class="ic i1">{icon("crown",19)}</div><b>{plan_stat}</b><span>{plan_sub}</span></div></div>
             {create_card}
-            <a class="btn bigbtn {'btn3' if (adm or pi['cpanel']) else 'btng'}" href=/cpanel style="margin:11px 0">{icon("server" if (adm or pi['cpanel']) else "lock",19)} {'cPanel খোলো — File Manager' if (adm or pi['cpanel']) else 'cPanel (Lock) — Plan দেখো'}</a>
-            <a class="btn bigbtn {'btnp' if (adm or pi['bot']) else 'btng'}" href=/bot style="margin:11px 0">{icon("bot" if (adm or pi['bot']) else "lock",19)} {'Bot Hosting খোলো — Python Bot' if (adm or pi['bot']) else 'Bot Hosting (Lock) — Plan দেখো'}</a>
+            {big_cpanel}{big_bot}
             <div class=plancard><div class=pname>{icon("gift",18)}Refer করে আয় করো</div>
             <p class=small>বন্ধুকে refer link দাও। সে plan কিনলেই তুমি bonus + commission পাবে।</p>
             <a class="btn bigbtn btnp" href=/refer>{icon("share",18)} আমার Refer Link</a></div>"""
             return self.send_html(page(c, "Home", body, u, "home", msg=msg, err=err))
+        if p == "/gift":
+            mine = ""
+            for r in c.execute("""SELECT gr.*,g.code FROM gift_redemptions gr
+                                  JOIN gift_codes g ON g.id=gr.gift_id
+                                  WHERE gr.user_id=? ORDER BY gr.id DESC LIMIT 30""", (u["id"],)).fetchall():
+                mine += f"""<div class=card><div class=row><b class=mono>{esc(r['code'])}</b>
+                <span class="badge on">Redeem হয়েছে</span></div>
+                <div class=small>{money(r['amount']) + ' ব্যালেন্স' if r['amount'] else ''}{' · ' + esc(r['plan_name']) + ' plan' if r['plan_name'] else ''} · {fmt_date(r['created'])}</div></div>"""
+            off = "" if setting(c,"gift_on")=="1" else '<div class=err>Gift Code এখন Admin বন্ধ রেখেছে।</div>'
+            body = f"""{off}<div class=hero><div class=lab>Gift Code</div><div class=amt>{money(u['balance'])}</div>
+            <div class=row><span class=wbtn>{icon("gift",17)}Code দিয়ে ব্যালেন্স / Plan নাও</span></div></div>
+            <div class=card><div class=sec><div class="ic i5">{icon("gift",18)}</div><h3>Gift Code Redeem করো</h3></div>
+            <form method=post action=/gift/redeem>
+            <label>Gift Code</label><input name=code required placeholder="GIFT-XXXX-XXXX-XXXX" style="text-transform:uppercase">
+            <button class="bigbtn btnp">{icon("gift",18)} Redeem করো</button></form>
+            <p class=small>একটা code এক ID থেকে একবারই redeem হবে। Code-এ ব্যালেন্স থাকলে ব্যালেন্সে যোগ হবে,
+            plan থাকলে plan চালু হবে (মেয়াদ থাকলে দিন যোগ হবে)।</p></div>
+            <h2>আমার Redeem History</h2>{mine or '<div class=card>এখনো কোনো Gift Code redeem করোনি।</div>'}"""
+            return self.send_html(page(c, "Gift Code", body, u, "gift", msg=msg, err=err))
         if p == "/refer":
             code = u["ref_code"] or ""
             bot_un = setting(c, "bot_username")
@@ -2015,6 +2123,7 @@ class H(BaseHTTPRequestHandler):
             <div class=plancard><div class=pname>{icon("gift",18)}Refer আয় — {money(u['refer_earned'])}</div>
             <p class=small>Refer link শেয়ার করে bonus + commission আয় করো।</p>
             <a class="btn bigbtn btnp" href=/refer>{icon("share",18)} Refer Link দেখো</a></div>
+            <a class="btn bigbtn btnp" href=/gift style="margin:11px 0">{icon("gift",19)} Gift Code Redeem করো</a>
             <a class="btn bigbtn {'btn3' if (is_admin(u) or pi['cpanel']) else 'btng'}" href=/cpanel style="margin:11px 0">{icon("server" if (is_admin(u) or pi['cpanel']) else "lock",19)} {'cPanel খোলো — File Manager' if (is_admin(u) or pi['cpanel']) else 'cPanel (Lock) — Plan দেখো'}</a>
             <a class="btn bigbtn {'btnp' if (is_admin(u) or pi['bot']) else 'btng'}" href=/bot style="margin:11px 0">{icon("bot" if (is_admin(u) or pi['bot']) else "lock",19)} {'Bot Hosting খোলো — Python Bot' if (is_admin(u) or pi['bot']) else 'Bot Hosting (Lock) — Plan দেখো'}</a>
 """
@@ -2072,6 +2181,27 @@ class H(BaseHTTPRequestHandler):
                                        mimetypes.guess_type(path)[0] or "application/octet-stream",
                                        cache=0, download_name=path.rsplit("/", 1)[-1])
             return self.cpanel_manager(c, u, pid, q, msg, err)
+        madm = re.match(r"^/admin/download/(site|cpanel|bot)/([A-Za-z0-9]+)$", p)
+        if madm:
+            if not is_admin(u):
+                return self.send_html(gate_html(c, "শুধু Admin ঢুকতে পারবে।"), 403)
+            kind_a, ident_a = madm.groups()
+            if kind_a == "site":
+                r = c.execute("SELECT * FROM sites WHERE id=?", (ident_a,)).fetchone()
+                if not r: return self.send_html("404", 404)
+                return self.send_bytes((r["html"] or "").encode(), "text/html", cache=0,
+                                       download_name=f"{r['name']}.html")
+            tbl = "cpanel_files" if kind_a == "cpanel" else "bot_files"
+            pr = c.execute(f"SELECT * FROM {'cpanel_projects' if kind_a=='cpanel' else 'bot_projects'} WHERE id=?",
+                           (ident_a,)).fetchone()
+            if not pr: return self.send_html("404", 404)
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+                for r in c.execute(f"SELECT * FROM {tbl} WHERE project_id=?" +
+                                   (" AND is_dir=0" if kind_a == "cpanel" else ""), (ident_a,)):
+                    z.writestr(r["path"], bytes(r["content"] or b""))
+            return self.send_bytes(buf.getvalue(), "application/zip", cache=0,
+                                   download_name=f"{pr['name']}.zip")
         if p == "/admin":
             if not is_admin(u):
                 return self.send_html(gate_html(c, "শুধু Admin ঢুকতে পারবে।"), 403)
@@ -2081,7 +2211,9 @@ class H(BaseHTTPRequestHandler):
     # ---------- cPanel pages ----------
     def cpanel_lock(self, c, u, msg="", err=""):
         pi = plan_info(c, u)
-        if pi["active"]:
+        if setting(c, "cpanel_on") != "1" and not is_admin(u):
+            why = "cPanel এখন Admin বন্ধ রেখেছে। পরে আবার দেখো, তোমার ফাইল থাকবে।"
+        elif pi["active"]:
             why = f"তোমার <b>{esc(pi['name'])}</b> plan-এ cPanel নেই। cPanel আছে এমন plan কিনলেই খুলবে।"
         elif pi["name"]:
             why = f"তোমার <b>{esc(pi['name'])}</b> plan-এর মেয়াদ শেষ। আবার plan কিনলেই cPanel খুলবে।"
@@ -2429,6 +2561,7 @@ class H(BaseHTTPRequestHandler):
                             if upi["active"] else ("মেয়াদ শেষ" if upi["name"] else "Plan নেই"))
                 rows += f"""<div class=card><b>{esc(usr['name'] or usr['email'])}</b> <span class=small>{esc(usr['email'])}</span>
                 {'<span class="badge off">BANNED</span>' if usr['banned'] else ''}
+                {'<span class="badge on">ADMIN — টাকা কাটবে না, সব খোলা</span>' if str(usr['telegram_id'] or '')==str(ADMIN_TG_ID) else ''}
                 <div class=small>ব্যালেন্স {money(usr['balance'])} · সাইট {n} · TG {esc(usr['telegram_id'] or '-')}</div>
                 <div class=small>Plan: <b>{plan_txt}</b> · cPanel: <b>{'চালু' if upi['cpanel'] else 'Lock'}</b>
                 {'· Storage ' + fmt_bytes(cpanel_used(c, usr['id'])) + (' / ' + str(upi['storage_mb']) + ' MB' if upi['storage_mb'] else '') if upi['cpanel'] else ''} · Bot Hosting: <b>{'চালু (' + str(bot_count(c, usr['id'])) + '/' + ('Unlimited' if not upi['bot_limit'] else str(upi['bot_limit'])) + ')' if upi['bot'] else 'Lock'}</b> · Refer: {c.execute("SELECT COUNT(*) n FROM users WHERE referred_by=?", (usr["id"],)).fetchone()["n"]} জন · আয় {money(usr["refer_earned"])}</div>
@@ -2444,24 +2577,34 @@ class H(BaseHTTPRequestHandler):
             return "<h2>Users</h2>" + rows
         if tab == "sites":
             rows = ""
-            for s in c.execute("SELECT s.*,u.email FROM sites s JOIN users u ON u.id=s.user_id ORDER BY s.created DESC").fetchall():
+            for s in c.execute("SELECT s.*,u.email,u.name uname,u.telegram_id utg FROM sites s JOIN users u ON u.id=s.user_id ORDER BY s.created DESC").fetchall():
                 rows += f"""<div class=card><b>{esc(s['name'])}</b> <span class="badge {'on' if s['enabled'] else 'off'}">{'ON' if s['enabled'] else 'OFF'}</span>
-                <div class=small>/s/{s['id']} · {esc(s['email'])} · views {s['views']}</div>
+                <div class=small>/s/{s['id']} · {esc(s['uname'] or s['email'])} · TG {esc(s['utg'] or '-')} · views {s['views']}</div>
                 <div class=row><a class="btn btn2" href=/s/{s['id']} target=_blank>খোলো</a>
+                <a class="btn btng" href=/admin/download/site/{s['id']}>{icon("archive",15)}HTML Download</a>
                 <form class=inline method=post action=/admin/toggle-site/{s['id']}><button class=btng>ON/OFF</button></form>
                 <form class=inline method=post action=/admin/del-site/{s['id']} onsubmit="return confirm('Delete hobe?')"><button class=btnr>Delete</button></form></div></div>"""
-            return "<h2>সব Sites</h2>" + (rows or "<div class=card>সাইট নেই</div>")
+            bulk = f"""<div class=card><h3>সব Site একসাথে Control</h3>
+            <div class=switch><label>Site Hosting global ON (OFF করলে member-এর সব site link বন্ধ, তোমারটা চলবে)</label></div>
+            <form method=post action=/admin/hosting-settings><input type=hidden name=which value=site>
+            <div class=switch><label>Site Hosting ON</label><input type=checkbox name=site_hosting_on {'checked' if setting(c,'site_hosting_on')=='1' else ''}></div>
+            <button class=bigbtn>Save</button></form>
+            <div class=row style="margin-top:8px">
+            <form class=inline method=post action=/admin/all-sites-off onsubmit="return confirm('Sob site OFF hobe?')"><button class=btnr>সব Site OFF করো</button></form>
+            <form class=inline method=post action=/admin/all-sites-on><button class=btn3>সব Site ON করো</button></form></div></div>"""
+            return "<h2>সব Sites — Full Control</h2>" + bulk + (rows or "<div class=card>সাইট নেই</div>")
         if tab == "cpanel":
             rows = ""
-            for pr in c.execute("""SELECT pr.*,u.email,u.name uname FROM cpanel_projects pr
+            for pr in c.execute("""SELECT pr.*,u.email,u.name uname,u.telegram_id utg FROM cpanel_projects pr
                                    JOIN users u ON u.id=pr.user_id ORDER BY pr.created DESC""").fetchall():
                 nf = c.execute("SELECT COUNT(*) n,COALESCE(SUM(size),0) t FROM cpanel_files WHERE project_id=? AND is_dir=0",
                                (pr["id"],)).fetchone()
                 rows += f"""<div class=card><b>{esc(pr['name'])}</b>
                 <span class="badge {'on' if pr['enabled'] else 'off'}">{'ON' if pr['enabled'] else 'OFF'}</span>
                 <span class=badge style="background:#e0e7ff;color:#3730a3">{'All Coding' if (pr['kind'] or 'cpanel')=='hosting' else 'cPanel'}</span>
-                <div class=small>/h/{pr['id']}/ · {esc(pr['uname'] or pr['email'])} · {nf['n']} ফাইল · {fmt_bytes(nf['t'])} · views {pr['views']}</div>
+                <div class=small>/h/{pr['id']}/ · {esc(pr['uname'] or pr['email'])} · TG {esc(pr['utg'] or '-')} · {nf['n']} ফাইল · {fmt_bytes(nf['t'])} · views {pr['views']}</div>
                 <div class=row><a class="btn btn2" href=/h/{pr['id']}/ target=_blank>খোলো</a>
+                <a class="btn btng" href=/admin/download/cpanel/{pr['id']}>{icon("archive",15)}ZIP Download</a>
                 <form class=inline method=post action=/admin/toggle-cpanel/{pr['id']}><button class=btng>ON/OFF</button></form>
                 <form class=inline method=post action=/admin/del-cpanel/{pr['id']} onsubmit="return confirm('Site + sob file delete hobe?')"><button class=btnr>Delete</button></form></div></div>"""
             tot = c.execute("""SELECT (SELECT COUNT(*) FROM cpanel_projects) n,
@@ -2472,6 +2615,14 @@ class H(BaseHTTPRequestHandler):
             <div class=stat><div class="ic i3">{icon("server",18)}</div><b>{tot['n']}</b><span>cPanel সাইট</span></div>
             <div class=stat><div class="ic i4">{icon("archive",18)}</div><b>{fmt_bytes(tot['t'])}</b><span>মোট storage ব্যবহার</span></div>
             <div class=stat><div class="ic i1">{icon("crown",18)}</div><b>{tot['cp']}</b><span>cPanel plan member</span></div></div>
+            <div class=card><h3>সব cPanel / All Coding একসাথে Control</h3>
+            <form method=post action=/admin/hosting-settings><input type=hidden name=which value=cpanel>
+            <div class=switch><label>cPanel global ON (OFF করলে member cPanel বন্ধ, তোমারটা খোলা)</label>
+            <input type=checkbox name=cpanel_on {'checked' if setting(c,'cpanel_on')=='1' else ''}></div>
+            <button class=bigbtn>Save</button></form>
+            <div class=row style="margin-top:8px">
+            <form class=inline method=post action=/admin/all-cpanel-off onsubmit="return confirm('Sob cPanel/hosting site OFF hobe?')"><button class=btnr>সব OFF করো</button></form>
+            <form class=inline method=post action=/admin/all-cpanel-on><button class=btn3>সব ON করো</button></form></div></div>
             {rows or '<div class=card>এখনো cPanel সাইট নেই</div>'}"""
         if tab == "bots":
             rows = ""
@@ -2486,7 +2637,11 @@ class H(BaseHTTPRequestHandler):
                 <div class=small>{esc(pr['uname'] or pr['email'])} · TG {esc(pr['utg'] or '-')} · {fmt_date(pr['created'])}
                 {('· ' + esc(pr['last_error'])) if pr['last_error'] else ''}</div>
                 <div class=row><form class=inline method=post action=/admin/bot-toggle/{pr['id']}><button class="{'btnr' if st=='running' else 'btn3'}">{'Stop' if st=='running' else 'Start'}</button></form>
-                <form class=inline method=post action=/admin/bot-delete/{pr['id']} onsubmit="return confirm('Bot + sob file delete hobe?')"><button class=btnr>Delete</button></form></div></div>"""
+                <form class=inline method=post action=/admin/bot-restart/{pr['id']}><button class=btn2>{icon("refresh",15)}Restart</button></form>
+                <a class="btn btng" href=/admin/download/bot/{pr['id']}>{icon("archive",15)}Coding ZIP</a>
+                <form class=inline method=post action=/admin/bot-delete/{pr['id']} onsubmit="return confirm('Bot + sob file delete hobe?')"><button class=btnr>Delete</button></form></div>
+                <details style="margin-top:8px"><summary style="cursor:pointer;font-weight:700">Bot Log দেখো</summary>
+                <pre style="background:#0b1020;color:#d7e2f7;border-radius:14px;padding:12px;font-size:12px;white-space:pre-wrap;word-break:break-all;max-height:300px;overflow:auto">{esc(bot_log_tail(c, pr, 80)) or 'Log নেই'}</pre></details></div>"""
             with _bot_lock:
                 running_n = sum(1 for e in _bot_procs.values() if e["proc"].poll() is None)
             tot = c.execute("""SELECT (SELECT COUNT(*) FROM bot_projects) n,
@@ -2503,6 +2658,9 @@ class H(BaseHTTPRequestHandler):
             <p class=small>কোন plan-এ Bot Hosting থাকবে আর কয়টা bot, সেটা <b>Plans</b> page থেকে set করো।
             Member-এর Python code server-এ আলাদা uid + resource limit-এ চলে, panel-এর secret পায় না।
             এটা full VM sandbox না — সন্দেহজনক bot এখান থেকে Stop/Delete করো।</p></div>
+            <div class=card><h3>সব Bot একসাথে Control</h3>
+            <div class=row><form class=inline method=post action=/admin/all-bots-stop onsubmit="return confirm('Sob bot OFF/Stop hobe?')"><button class=btnr>সব Bot OFF (Stop) করো</button></form></div>
+            <p class=small>উপরের Bot Hosting OFF করলেও member-এর সব bot auto বন্ধ হবে, তোমার bot চলবে। প্রতিটা bot-এ Start/Stop/Restart/Log/Coding ZIP/Delete আছে।</p></div>
             {rows or '<div class=card>এখনো কোনো bot নেই</div>'}"""
         if tab == "deposits":
             rows = ""
@@ -2601,6 +2759,53 @@ class H(BaseHTTPRequestHandler):
             <div class=stat><div class="ic i3">{icon("banknote",18)}</div><b>{money(tot['t'])}</b><span>মোট plan আয়</span></div>
             <div class=stat><div class="ic i6">{icon("users",18)}</div><b>{c.execute("SELECT COUNT(*) n FROM users WHERE plan_id IS NOT NULL AND (plan_until=0 OR plan_until>?)", (int(time.time()),)).fetchone()['n']}</b><span>Active plan member</span></div></div>
             {rows or '<div class=card>এখনো plan বিক্রি হয়নি</div>'}"""
+        if tab == "gift":
+            plan_opts = '<option value="">Plan নেই (শুধু ব্যালেন্স)</option>' + "".join(
+                f'<option value={pl["id"]}>{esc(pl["name"])} — {money(pl["price"])} / {pl["days"]} দিন</option>'
+                for pl in c.execute("SELECT * FROM plans ORDER BY price").fetchall())
+            rows = ""
+            for g in c.execute("""SELECT g.*,p.name plan_name FROM gift_codes g
+                                  LEFT JOIN plans p ON p.id=g.plan_id ORDER BY g.id DESC""").fetchall():
+                exp = fmt_date(g["expires"]) if g["expires"] else "মেয়াদ নেই"
+                rows += f"""<div class=card><div class=row><b class=mono>{esc(g['code'])}</b>
+                <span class="badge {'on' if g['enabled'] else 'off'}">{'ON' if g['enabled'] else 'OFF'}</span>
+                <span class=small>ব্যবহার {g['used']}/{'Unlimited' if not g['max_use'] else g['max_use']}</span></div>
+                <div class=small>{money(g['amount']) + ' ব্যালেন্স' if g['amount'] else ''}{' · ' + esc(g['plan_name']) + ' plan' if g['plan_name'] else ''} · মেয়াদ: {exp}{' · ' + esc(g['note']) if g['note'] else ''}</div>
+                <div class=row><button class=btn2 onclick="copyTxt('{esc(g['code'])}')">{icon("copy",15)}Copy Code</button>
+                <form class=inline method=post action=/admin/gift-toggle/{g['id']}><button class=btng>ON/OFF</button></form>
+                <form class=inline method=post action=/admin/gift-delete/{g['id']} onsubmit="return confirm('Gift code delete hobe?')"><button class=btnr>Delete</button></form></div></div>"""
+            reds = ""
+            for r in c.execute("""SELECT gr.*,g.code,u.name uname,u.telegram_id utg FROM gift_redemptions gr
+                                  JOIN gift_codes g ON g.id=gr.gift_id JOIN users u ON u.id=gr.user_id
+                                  ORDER BY gr.id DESC LIMIT 50""").fetchall():
+                reds += f"""<div class=card><b class=mono>{esc(r['code'])}</b>
+                <div class=small>{esc(r['uname'] or 'Member')} · TG {esc(r['utg'] or '-')} · {money(r['amount'])}{' · ' + esc(r['plan_name']) if r['plan_name'] else ''} · {fmt_date(r['created'])}</div></div>"""
+            tot = c.execute("""SELECT (SELECT COUNT(*) FROM gift_codes) n,
+                (SELECT COUNT(*) FROM gift_redemptions) rn,
+                (SELECT COALESCE(SUM(amount),0) FROM gift_redemptions) t""").fetchone()
+            return f"""<h2>Gift Code</h2><div class=grid>
+            <div class=stat><div class="ic i5">{icon("gift",18)}</div><b>{tot['n']}</b><span>মোট Gift Code</span></div>
+            <div class=stat><div class="ic i3">{icon("check",18)}</div><b>{tot['rn']}</b><span>Redeem হয়েছে</span></div>
+            <div class=stat><div class="ic i1">{icon("banknote",18)}</div><b>{money(tot['t'])}</b><span>Gift ব্যালেন্স দেওয়া</span></div></div>
+            <div class=card><form method=post action=/admin/gift-settings>
+            <div class=switch><label>Gift Code ON (member redeem করতে পারবে)</label>
+            <input type=checkbox name=gift_on {'checked' if setting(c,'gift_on')=='1' else ''}></div>
+            <button class=bigbtn>Save</button></form></div>
+            <div class=card><h3>নতুন Gift Code তৈরি করো</h3>
+            <form method=post action=/admin/gift-create>
+            <label>Code (খালি রাখলে নিজে তৈরি হবে)</label><input name=code placeholder="যেমন: EID2026 বা খালি রাখো" style="text-transform:uppercase">
+            <div class=row><div style="flex:1;min-width:130px"><label>ব্যালেন্স (৳, 0 = নেই)</label>
+            <input name=amount type=number step=any value=0></div>
+            <div style="flex:1;min-width:130px"><label>কয়জন ব্যবহার করতে পারবে (0 = Unlimited)</label>
+            <input name=max_use type=number value=1></div>
+            <div style="flex:1;min-width:130px"><label>মেয়াদ কত দিন (0 = মেয়াদ নেই)</label>
+            <input name=days type=number value=0></div></div>
+            <label>Plan gift (চাইলে)</label><select name=plan_id>{plan_opts}</select>
+            <label>Note (চাইলে)</label><input name=note placeholder="যেমন: Eid offer">
+            <button class="bigbtn btnp">{icon("gift",17)} Gift Code তৈরি করো</button></form>
+            <p class=small>ব্যালেন্স + plan দুটোই দেওয়া যাবে, যেকোনো একটাও দেওয়া যাবে। এক ID এক code একবারই redeem করতে পারবে, limit শেষ হলে আর চলবে না। Member <b>Gift Code</b> button/page থেকে redeem করবে, redeem হলেই তোমার বটে message আসবে।</p></div>
+            <h3>সব Gift Code</h3>{rows or '<div class=card>এখনো Gift Code নেই — উপরে তৈরি করো।</div>'}
+            <h3>Redeem History</h3>{reds or '<div class=card>এখনো কেউ redeem করেনি।</div>'}"""
         if tab == "refer":
             rows = ""
             for r in c.execute("""SELECT u.name,u.telegram_id,u.refer_earned,
@@ -2668,14 +2873,35 @@ class H(BaseHTTPRequestHandler):
             <button class="bigbtn btn3">{icon("megaphone",17)} Test message পাঠাও</button></form>
             <p class=small>চাপ দিলে এখনই তোমার বটে একটা test message যাবে — setting ঠিক আছে কিনা বুঝবে।</p></div>"""
         if tab == "settings":
-            return f"""<h2>Site Setting</h2><div class=card><form method=post action=/admin/settings>
+            def sw(key, label):
+                return (f'<div class=switch><label>{label}</label>'
+                        f'<input type=checkbox name={key} {"checked" if setting(c,key)=="1" else ""}></div>')
+            return f"""<h2>Welcome / Site Setting — সব এখান থেকে set করো</h2>
+            <div class=card><form method=post action=/admin/settings>
             <label>Site name</label><input name=site_name value="{esc(setting(c,'site_name'))}">
-            <label>Welcome line</label><input name=welcome value="{esc(setting(c,'welcome'))}">
+            <label>Home Welcome message (Member Panel Home-এ দেখাবে)</label>
+            <textarea name=welcome rows=2>{esc(setting(c,'welcome'))}</textarea>
+            <label>Bot Hosting Welcome message (Bot Hosting page খুললেই আসবে)</label>
+            <textarea name=bot_welcome rows=2>{esc(setting(c,'bot_welcome'))}</textarea>
+            <label>cPanel Welcome message (cPanel page খুললেই আসবে)</label>
+            <textarea name=cpanel_welcome rows=2>{esc(setting(c,'cpanel_welcome'))}</textarea>
             <label>Announcement (সবার উপরে দেখাবে)</label><input name=announcement value="{esc(setting(c,'announcement'))}">
             <label>HTML max size (KB)</label><input name=max_html_kb type=number value="{esc(setting(c,'max_html_kb'))}">
+            <h3>সব Hosting ON/OFF (OFF করলে member-এর বন্ধ, তোমার সব খোলা)</h3>
+            {sw("site_hosting_on","Site Hosting ON")}{sw("cpanel_on","cPanel ON")}
+            {sw("bot_hosting_on","Bot Hosting ON")}{sw("gift_on","Gift Code ON")}
+            {sw("auto_on","Auto Deposit ON")}{sw("manual_on","Manual Deposit ON")}
+            {sw("refer_on","Refer ON")}{sw("force_join_on","Force Join ON")}
+            <h3>Home-এ সামনে কোন button দেখাবে</h3>
+            {sw("home_btn_bot","Bot Hosting button")}{sw("home_btn_site","Site Hosting button")}
+            {sw("home_btn_cpanel","cPanel button")}{sw("home_btn_plan","Plan button")}
+            {sw("home_btn_deposit","Auto Pay / Manually Pay button")}{sw("home_btn_gift","Gift Code button")}
+            {sw("home_btn_refer","Refer button")}{sw("home_btn_sites","আমার সাইট / প্রোফাইল button")}
             <div class=switch><label>Maintenance ON (member কাজ বন্ধ)</label>
             <input type=checkbox name=maintenance {'checked' if setting(c,'maintenance')=='1' else ''}></div>
-            <button>Save</button></form></div>"""
+            <button class=bigbtn>Save — সব set হয়ে যাবে</button></form>
+            <p class=small>Welcome message বদলালে Member Home, Bot Hosting আর cPanel page-এ সাথে সাথে বদলাবে।
+            Bot Hosting/cPanel page-এ <b>Member Panel / Home</b> button সবসময় থাকবে বের হওয়ার জন্য।</p></div>"""
         if tab == "bot":
             return f"""<h2>Mini Bot</h2><div class=card>
             <p>Bot token: <b>{'সেট আছে' if BOT_TOKEN else 'সেট নেই — Railway env BOT_TOKEN দাও'}</b><br>
@@ -2711,6 +2937,9 @@ class H(BaseHTTPRequestHandler):
         <div class=switch><label>Refer system</label><input type=checkbox name=refer_on {'checked' if setting(c,'refer_on')=='1' else ''}></div>
         <div class=switch><label>Force Join Channel</label><input type=checkbox name=force_join_on {'checked' if setting(c,'force_join_on')=='1' else ''}></div>
         <div class=switch><label>Bot Hosting (Python Bot)</label><input type=checkbox name=bot_hosting_on {'checked' if setting(c,'bot_hosting_on')=='1' else ''}></div>
+        <div class=switch><label>Site Hosting</label><input type=checkbox name=site_hosting_on {'checked' if setting(c,'site_hosting_on')=='1' else ''}></div>
+        <div class=switch><label>cPanel</label><input type=checkbox name=cpanel_on {'checked' if setting(c,'cpanel_on')=='1' else ''}></div>
+        <div class=switch><label>Gift Code</label><input type=checkbox name=gift_on {'checked' if setting(c,'gift_on')=='1' else ''}></div>
         <div class=switch><label>Site hosting notice বটে আসবে</label><input type=checkbox name=notify_site_on {'checked' if setting(c,'notify_site_on')=='1' else ''}></div>
         <div class=switch><label>Bot hosting notice + coding বটে আসবে</label><input type=checkbox name=notify_bot_on {'checked' if setting(c,'notify_bot_on')=='1' else ''}></div>
         <div class=switch><label>Maintenance (member কাজ বন্ধ)</label><input type=checkbox name=maintenance {'checked' if setting(c,'maintenance')=='1' else ''}></div>
@@ -2723,12 +2952,13 @@ class H(BaseHTTPRequestHandler):
         <a href="/admin?tab=plans"><i class=i1>{icon("crown",19)}</i>Plans</a>
         <a href="/admin?tab=plan-sales"><i class=i4>{icon("sales",19)}</i>Plan Sales</a>
         <a href="/admin?tab=refer"><i class=i5>{icon("gift",19)}</i>Refer Setting</a>
+        <a href="/admin?tab=gift"><i class=i1>{icon("gift",19)}</i>Gift Code</a>
         <a href="/admin?tab=notify"><i class=i4>{icon("megaphone",19)}</i>Hosting Notice</a>
         <a href="/admin?tab=force-join"><i class=i5>{icon("megaphone",19)}</i>Force Join</a>
         <a href="/admin?tab=deposits"><i class=i5>{icon("banknote",19)}</i>Deposits</a>
         <a href="/admin?tab=auto-deposit"><i class=i3>{icon("bolt",19)}</i>Auto Deposit</a>
         <a href="/admin?tab=manual-deposit"><i class=i4>{icon("card",19)}</i>Manual Deposit</a>
-        <a href="/admin?tab=settings"><i class=i6>{icon("sliders",19)}</i>Site Setting</a>
+        <a href="/admin?tab=settings"><i class=i6>{icon("sliders",19)}</i>Welcome / Setting</a>
         <a href="/admin?tab=bot"><i class=i2>{icon("bot",19)}</i>Mini Bot</a></div>"""
 
     def auto_verify(self, c, u, dep_id):
@@ -2887,6 +3117,8 @@ class H(BaseHTTPRequestHandler):
                 c.commit(); c.close(); return self.redirect("/sites?msg=" + quote("হয়ে গেছে"))
             if not self.rate_ok("hosting", 30):
                 c.close(); return self.send_json({"ok": False, "msg": "একটু পরে আবার চেষ্টা করো"}, 429)
+            if not is_admin(u) and setting(c, "site_hosting_on") != "1":
+                c.close(); return self.send_json({"ok": False, "msg": "Site Hosting এখন Admin বন্ধ রেখেছে"}, 403)
             if not is_admin(u):
                 pi_h = plan_info(c, u)
                 if not pi_h["active"]:
@@ -3290,6 +3522,8 @@ class H(BaseHTTPRequestHandler):
             if p.startswith("/edit/"):
                 c.execute("UPDATE sites SET name=?,html=? WHERE id=? AND user_id=?", (name, html_code, p[6:], u["id"]))
                 c.commit(); c.close(); return self.redirect("/sites?msg=" + quote("Save হয়েছে"))
+            if not is_admin(u) and setting(c, "site_hosting_on") != "1":
+                c.close(); return self.redirect("/?err=" + quote("Site Hosting এখন Admin বন্ধ রেখেছে"))
             if not is_admin(u):
                 pi = plan_info(c, u)
                 if not pi["active"]:
@@ -3302,28 +3536,72 @@ class H(BaseHTTPRequestHandler):
                                 (PUBLIC_URL or "") + f"/s/{sid}", 1, len(html_code.encode()))
             c.commit(); c.close()
             return self.redirect("/sites?msg=" + quote(f"লিংক তৈরি: /s/{sid}"))
+        if p == "/gift/redeem":
+            if maint: return self.redirect("/gift?err=" + quote("Maintenance চলছে"))
+            if setting(c, "gift_on") != "1":
+                c.close(); return self.redirect("/gift?err=" + quote("Gift Code এখন Admin বন্ধ রেখেছে"))
+            if not self.rate_ok("gift", 20):
+                c.close(); return self.redirect("/gift?err=" + quote("একটু পরে আবার চেষ্টা করো"))
+            code = re.sub(r"\s+", "", str(f.get("code", ""))).upper()
+            g = c.execute("SELECT * FROM gift_codes WHERE upper(code)=?", (code,)).fetchone()
+            if not g or not g["enabled"]:
+                c.close(); return self.redirect("/gift?err=" + quote("Gift Code ঠিক নেই / বন্ধ আছে"))
+            if g["expires"] and g["expires"] < int(time.time()):
+                c.close(); return self.redirect("/gift?err=" + quote("Gift Code-এর মেয়াদ শেষ"))
+            if c.execute("SELECT id FROM gift_redemptions WHERE gift_id=? AND user_id=?",
+                         (g["id"], u["id"])).fetchone():
+                c.close(); return self.redirect("/gift?err=" + quote("এই Gift Code তুমি আগেই redeem করেছো"))
+            # max_use claim: ekbare ekjon-i slot pabe, double redeem hobe na
+            claim = c.execute("""UPDATE gift_codes SET used=used+1 WHERE id=? AND enabled=1
+                                 AND (max_use=0 OR used<max_use)""", (g["id"],))
+            if not claim.rowcount:
+                c.rollback(); c.close()
+                return self.redirect("/gift?err=" + quote("Gift Code-এর limit শেষ হয়ে গেছে"))
+            pl = c.execute("SELECT * FROM plans WHERE id=?", (g["plan_id"],)).fetchone() if g["plan_id"] else None
+            amount = float(g["amount"] or 0)
+            try:
+                c.execute("""INSERT INTO gift_redemptions(gift_id,user_id,amount,plan_name,created)
+                             VALUES(?,?,?,?,?)""",
+                          (g["id"], u["id"], amount, pl["name"] if pl else "", int(time.time())))
+            except Exception:
+                c.rollback(); c.close()
+                return self.redirect("/gift?err=" + quote("এই Gift Code তুমি আগেই redeem করেছো"))
+            if amount:
+                c.execute("UPDATE users SET balance=balance+? WHERE id=?", (amount, u["id"]))
+            if pl:
+                apply_plan(c, u, pl)
+                c.execute("""INSERT INTO plan_sales(user_id,plan_id,plan_name,price,days,site_limit,
+                             cpanel,storage_mb,bot,bot_limit,created) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                          (u["id"], pl["id"], pl["name"] + " (Gift)", 0, pl["days"], pl["site_limit"],
+                           int(pl["cpanel"] or 0), int(pl["storage_mb"] or 0),
+                           int(pl["bot"] or 0), int(pl["bot_limit"] or 0), int(time.time())))
+            c.commit(); c.close()
+            tg_notify(ADMIN_TG_ID, f"<b>Gift Code Redeem</b>\nMember: {esc(u['name'] or 'Member')} "
+                      f"(ID: {esc(u['telegram_id'] or u['id'])})\nCode: <code>{esc(g['code'])}</code>"
+                      + (f"\nBalance: {money(amount)}" if amount else "")
+                      + (f"\nPlan: {esc(pl['name'])}" if pl else ""))
+            got = []
+            if amount: got.append(money(amount) + " ব্যালেন্স")
+            if pl: got.append(pl["name"] + " plan")
+            return self.redirect("/gift?msg=" + quote("Gift Code সফল! পেয়েছো: " + (" + ".join(got) or "—")))
         if p.startswith("/plan/buy/"):
             if maint: return self.redirect("/plan?err=" + quote("Maintenance চলছে"))
             pl = c.execute("SELECT * FROM plans WHERE id=? AND enabled=1", (p.rsplit("/", 1)[1],)).fetchone()
             if not pl: c.close(); return self.redirect("/plan?err=" + quote("Plan পাওয়া যায়নি"))
-            price = float(pl["price"] or 0)
-            cur = c.execute("UPDATE users SET balance=balance-? WHERE id=? AND balance>=?", (price, u["id"], price))
-            if not cur.rowcount:
-                c.close(); return self.redirect("/deposit?err=" + quote(f"ব্যালেন্স কম, {pl['name']} plan-এর দাম {money(price)} — আগে ডিপোজিট করো"))
+            adm_buy = is_admin(u)
+            price = 0.0 if adm_buy else float(pl["price"] or 0)  # Admin ID theke taka kate na
+            if not adm_buy:
+                cur = c.execute("UPDATE users SET balance=balance-? WHERE id=? AND balance>=?", (price, u["id"], price))
+                if not cur.rowcount:
+                    c.close(); return self.redirect("/deposit?err=" + quote(f"ব্যালেন্স কম, {pl['name']} plan-এর দাম {money(price)} — আগে ডিপোজিট করো"))
             now = int(time.time())
-            base = max(now, u["plan_until"] or 0) if plan_info(c, u)["active"] and u["plan_until"] else now
-            until = 0 if not pl["days"] else base + int(pl["days"]) * 86400
-            c.execute("""UPDATE users SET plan_id=?,plan_name=?,plan_until=?,plan_sites=?,
-                         plan_cpanel=?,plan_storage_mb=?,plan_bot=?,plan_bot_limit=? WHERE id=?""",
-                      (pl["id"], pl["name"], until, pl["site_limit"],
-                       int(pl["cpanel"] or 0), int(pl["storage_mb"] or 0),
-                       int(pl["bot"] or 0), int(pl["bot_limit"] or 0), u["id"]))
+            apply_plan(c, u, pl)
             c.execute("""INSERT INTO plan_sales(user_id,plan_id,plan_name,price,days,site_limit,cpanel,storage_mb,bot,bot_limit,created)
                          VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
                       (u["id"], pl["id"], pl["name"], price, pl["days"], pl["site_limit"],
                        int(pl["cpanel"] or 0), int(pl["storage_mb"] or 0),
                        int(pl["bot"] or 0), int(pl["bot_limit"] or 0), now))
-            ref_tg, ref_amt = refer_reward(c, u, price)
+            ref_tg, ref_amt = (None, 0) if adm_buy else refer_reward(c, u, price)
             c.commit(); c.close()
             if ref_tg and ref_amt:
                 tg_notify(ref_tg, f"<b>Refer আয় হয়েছে!</b>\nতোমার refer করা member plan কিনেছে।\n{money(ref_amt)} তোমার ব্যালেন্সে যোগ হয়েছে।")
@@ -3382,19 +3660,81 @@ class H(BaseHTTPRequestHandler):
             if not is_admin(u): return self.send_html("403", 403)
             if p == "/admin/balance":
                 amt = float(f.get("amount", 0) or 0); uid = f.get("user_id")
+                tgt = c.execute("SELECT telegram_id,balance FROM users WHERE id=?", (uid,)).fetchone()
+                if tgt and str(tgt["telegram_id"] or "") == str(ADMIN_TG_ID) and \
+                   (f.get("act") == "cut" or (f.get("act") == "set" and amt < float(tgt["balance"] or 0))):
+                    c.close(); return self.redirect("/admin?tab=users&err=" + quote("Admin ID থেকে টাকা কাটা যাবে না"))
                 if f.get("act") == "add": c.execute("UPDATE users SET balance=balance+? WHERE id=?", (amt, uid))
                 elif f.get("act") == "cut": c.execute("UPDATE users SET balance=MAX(0,balance-?) WHERE id=?", (amt, uid))
                 else: c.execute("UPDATE users SET balance=? WHERE id=?", (max(0, amt), uid))
                 c.commit(); c.close(); return self.redirect("/admin?tab=users&msg=" + quote("Balance update হয়েছে"))
             if p == "/admin/quick":
-                for k in ("auto_on", "manual_on", "maintenance", "refer_on", "force_join_on", "bot_hosting_on", "notify_site_on", "notify_bot_on"):
+                for k in ("auto_on", "manual_on", "maintenance", "refer_on", "force_join_on", "bot_hosting_on", "notify_site_on", "notify_bot_on", "site_hosting_on", "cpanel_on", "gift_on"):
                     set_setting(c, k, "1" if f.get(k) else "0")
                 c.commit(); c.close(); return self.redirect("/admin?msg=" + quote("Save হয়েছে"))
             if p == "/admin/settings":
-                for k in ("site_name", "welcome", "announcement", "max_html_kb"):
+                for k in ("site_name", "welcome", "bot_welcome", "cpanel_welcome",
+                          "announcement", "max_html_kb"):
                     set_setting(c, k, f.get(k, ""))
-                set_setting(c, "maintenance", "1" if f.get("maintenance") else "0")
-                c.commit(); c.close(); return self.redirect("/admin?tab=settings&msg=" + quote("Save হয়েছে"))
+                for k in ("maintenance", "site_hosting_on", "cpanel_on", "bot_hosting_on",
+                          "gift_on", "auto_on", "manual_on", "refer_on", "force_join_on",
+                          "home_btn_bot", "home_btn_site", "home_btn_cpanel", "home_btn_plan",
+                          "home_btn_deposit", "home_btn_gift", "home_btn_refer", "home_btn_sites"):
+                    set_setting(c, k, "1" if f.get(k) else "0")
+                c.commit(); _join_cache.clear(); c.close()
+                return self.redirect("/admin?tab=settings&msg=" + quote("Save হয়েছে — Welcome/Home button/ON-OFF সব set"))
+            if p == "/admin/hosting-settings":
+                if f.get("which") == "cpanel":
+                    set_setting(c, "cpanel_on", "1" if f.get("cpanel_on") else "0"); tab_h = "cpanel"
+                else:
+                    set_setting(c, "site_hosting_on", "1" if f.get("site_hosting_on") else "0"); tab_h = "sites"
+                c.commit(); c.close()
+                return self.redirect(f"/admin?tab={tab_h}&msg=" + quote("Save হয়েছে"))
+            if p == "/admin/gift-settings":
+                set_setting(c, "gift_on", "1" if f.get("gift_on") else "0")
+                c.commit(); c.close(); return self.redirect("/admin?tab=gift&msg=" + quote("Save হয়েছে"))
+            if p == "/admin/gift-create":
+                try:
+                    amount = max(0.0, float(f.get("amount") or 0))
+                    max_use = max(0, int(float(f.get("max_use") or 0)))
+                    days = max(0, int(float(f.get("days") or 0)))
+                except Exception:
+                    c.close(); return self.redirect("/admin?tab=gift&err=" + quote("Amount/limit/din সংখ্যায় দাও"))
+                plan_id = f.get("plan_id") or None
+                pl = c.execute("SELECT * FROM plans WHERE id=?", (plan_id,)).fetchone() if plan_id else None
+                if plan_id and not pl:
+                    c.close(); return self.redirect("/admin?tab=gift&err=" + quote("Plan পাওয়া যায়নি"))
+                if not amount and not pl:
+                    c.close(); return self.redirect("/admin?tab=gift&err=" + quote("ব্যালেন্স বা Plan যেকোনো একটা দাও"))
+                code = re.sub(r"[^A-Z0-9-]", "", str(f.get("code", "")).upper().strip())
+                if code:
+                    if not (4 <= len(code) <= 40):
+                        c.close(); return self.redirect("/admin?tab=gift&err=" + quote("Code 4-40 অক্ষর, শুধু letter/number/- দাও"))
+                    if c.execute("SELECT id FROM gift_codes WHERE upper(code)=?", (code,)).fetchone():
+                        c.close(); return self.redirect("/admin?tab=gift&err=" + quote("এই Code আগেই আছে, অন্য Code দাও"))
+                else:
+                    code = gen_gift_code(c)
+                expires = int(time.time()) + days * 86400 if days else 0
+                c.execute("""INSERT INTO gift_codes(code,amount,plan_id,max_use,expires,note,created)
+                             VALUES(?,?,?,?,?,?,?)""",
+                          (code, amount, pl["id"] if pl else None, max_use, expires,
+                           re.sub(r"[<>]", "", str(f.get("note", "")))[:80], int(time.time())))
+                c.commit(); c.close()
+                return self.redirect("/admin?tab=gift&msg=" + quote(f"Gift Code তৈরি হয়েছে: {code}"))
+            if p in ("/admin/all-sites-off", "/admin/all-sites-on",
+                     "/admin/all-cpanel-off", "/admin/all-cpanel-on", "/admin/all-bots-stop"):
+                if p == "/admin/all-bots-stop":
+                    ids = [r["id"] for r in c.execute("SELECT id FROM bot_projects").fetchall()]
+                    c.close()
+                    for pid_a in ids: bot_stop(pid_a)
+                    return self.redirect("/admin?tab=bots&msg=" + quote("সব Bot OFF (Stop) করা হয়েছে"))
+                val = 1 if p.endswith("-on") else 0
+                if "sites" in p:
+                    c.execute("UPDATE sites SET enabled=?", (val,)); tab_a = "sites"
+                else:
+                    c.execute("UPDATE cpanel_projects SET enabled=?", (val,)); tab_a = "cpanel"
+                c.commit(); c.close()
+                return self.redirect(f"/admin?tab={tab_a}&msg=" + quote("সব " + ("ON" if val else "OFF") + " করা হয়েছে"))
             if p == "/admin/plan-save":
                 name = re.sub(r"[<>]", "", f.get("name", "Plan"))[:60] or "Plan"
                 try:
@@ -3520,7 +3860,7 @@ class H(BaseHTTPRequestHandler):
                 set_setting(c, "bot_hosting_on", "1" if f.get("bot_hosting_on") else "0")
                 c.commit(); c.close()
                 return self.redirect("/admin?tab=bots&msg=" + quote("Save হয়েছে — বন্ধ থাকলে member bot auto বন্ধ হবে"))
-            m = re.match(r"^/admin/(ban|del-user|toggle-site|del-site|dep-approve|dep-reject|plan-delete|toggle-cpanel|del-cpanel|bot-toggle|bot-delete)/(.+)$", p)
+            m = re.match(r"^/admin/(ban|del-user|toggle-site|del-site|dep-approve|dep-reject|plan-delete|toggle-cpanel|del-cpanel|bot-toggle|bot-delete|bot-restart|gift-toggle|gift-delete)/(.+)$", p)
             if m:
                 act, ident = m.groups()
                 if act == "bot-toggle":
@@ -3532,6 +3872,16 @@ class H(BaseHTTPRequestHandler):
                 elif act == "bot-delete":
                     c.close(); bot_delete(ident)
                     return self.redirect("/admin?tab=bots&msg=" + quote("Bot delete হয়েছে"))
+                elif act == "bot-restart":
+                    c.close(); bot_stop(ident, keep_desired=True)
+                    ok_r, msg_r = bot_start(ident, manual=True)
+                    return self.redirect("/admin?tab=bots&" + ("msg=" if ok_r else "err=") + quote(msg_r))
+                elif act == "gift-toggle":
+                    c.execute("UPDATE gift_codes SET enabled=1-enabled WHERE id=?", (ident,))
+                    c.commit(); c.close(); return self.redirect("/admin?tab=gift&msg=" + quote("হয়ে গেছে"))
+                elif act == "gift-delete":
+                    c.execute("DELETE FROM gift_codes WHERE id=?", (ident,))
+                    c.commit(); c.close(); return self.redirect("/admin?tab=gift&msg=" + quote("Gift Code delete হয়েছে"))
                 elif act == "ban":
                     c.execute("UPDATE users SET banned=1-banned WHERE id=? AND (telegram_id IS NULL OR telegram_id!=?)", (ident, str(ADMIN_TG_ID)))
                     c.commit()
@@ -3598,6 +3948,7 @@ def bot_loop():
             {"command": "plan", "description": "👑 Plan কিনো"}, {"command": "cpanel", "description": "🖥️ cPanel বড় সাইট"},
             {"command": "bothosting", "description": "🤖 Bot Hosting (Python Bot)"},
             {"command": "refer", "description": "🎁 Refer করে আয়"},
+            {"command": "gift", "description": "🎁 Gift Code"},
             {"command": "deposit", "description": "💰 ডিপোজিট"}, {"command": "balance", "description": "💳 ব্যালেন্স"},
             {"command": "admin", "description": "🛡️ Admin Panel"}]})
     offset = 0
@@ -3605,7 +3956,7 @@ def bot_loop():
              "/create": ("/create", "🌐 All Coding Hosting"), "/sites": ("/sites", "🌐 আমার সাইট"),
              "/plan": ("/plan", "👑 Plan কিনো"), "/cpanel": ("/cpanel", "🖥️ cPanel খোলো"),
              "/bothosting": ("/bot", "🤖 Bot Hosting খোলো"), "/bot": ("/bot", "🤖 Bot Hosting খোলো"),
-             "/refer": ("/refer", "🎁 Refer Link দেখো"),
+             "/refer": ("/refer", "🎁 Refer Link দেখো"), "/gift": ("/gift", "🎁 Gift Code Redeem"),
              "/deposit": ("/deposit", "💰 ডিপোজিট করো"), "/balance": ("/profile", "💳 ব্যালেন্স দেখো"),
              "/admin": ("/admin", "🛡️ Admin Panel খোলো")}
     while True:
@@ -3687,7 +4038,8 @@ def bot_loop():
                           [btn("⚡ Auto Pay", "success", web_app={"url": PUBLIC_URL + "/deposit?type=auto"}),
                            btn("💳 Manually Pay", "primary", web_app={"url": PUBLIC_URL + "/deposit?type=manual"})],
                           [btn("🎁 Refer আয়", "danger", web_app={"url": PUBLIC_URL + "/refer"}),
-                           btn("👤 প্রোফাইল", "primary", web_app={"url": PUBLIC_URL + "/profile"})],
+                           btn("🎁 Gift Code", "danger", web_app={"url": PUBLIC_URL + "/gift"})],
+                          [btn("👤 প্রোফাইল", "primary", web_app={"url": PUBLIC_URL + "/profile"})],
                           [btn("🖥️ cPanel — বড় সাইট", "primary", web_app={"url": PUBLIC_URL + "/cpanel"}),
                            btn("🤖 Bot Hosting", "danger", web_app={"url": PUBLIC_URL + "/bot"})]]
                     if str((m.get("from") or {}).get("id")) == str(ADMIN_TG_ID):
