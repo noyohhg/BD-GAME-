@@ -789,20 +789,25 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
                 <b>{money(d['amount'])}</b> · {esc(d['kind'])} · {esc(d['method'])}
                 <span class="badge {badge}">{esc(d['status'])}</span></div>
                 <div class=small>#{d['id']} {esc(d['trx_id'] or '')}</div>{verify}</div>"""
-            auto_card = f"""<div class=card><div class=sec><div class="ic i3">{icon("bolt",18)}</div><h3>Auto Deposit (QuickPay)</h3></div>
+            auto_card = f"""<div class=card><div class=sec><div class="ic i3">{icon("bolt",18)}</div><h3>Auto Pay</h3></div>
             <div class=row style="margin:4px 0 10px">{logo_row}</div>
             <form method=post action=/deposit/auto>
             <label>Amount (৳)</label><input name=amount type=number step=any required>
             <label>Method</label><select name=method><option value=bkash>bKash</option><option value=nagad>Nagad</option><option value=rocket>Rocket</option></select>
-            <button class=bigbtn>{icon("bolt",18)} Pay Now — Payment Link বানাও</button></form></div>""" if setting(c, 'auto_on') == '1' else '<div class=card>Auto deposit এখন বন্ধ আছে।</div>'
-            manual_card = f"""<div class=card><div class=sec><div class="ic i4">{icon("card",18)}</div><h3>Manual Deposit</h3></div>
+            <button class=bigbtn>{icon("bolt",18)} Auto Pay — Payment Link বানাও</button></form></div>""" if setting(c, 'auto_on') == '1' else '<div class=card>Auto deposit এখন বন্ধ আছে।</div>'
+            manual_card = f"""<div class=card><div class=sec><div class="ic i4">{icon("card",18)}</div><h3>Manually Pay</h3></div>
             <p class=small>নিচের নম্বরে টাকা পাঠিয়ে TrxID দাও। Admin approve করলে ব্যালেন্স যোগ হবে।</p>{nums}
             <form method=post action=/deposit/manual><label>Amount (৳)</label><input name=amount type=number step=any required>
             <label>Method</label><select name=method><option value=bkash>bKash</option><option value=nagad>Nagad</option><option value=rocket>Rocket</option></select>
             <label>TrxID</label><input name=trx_id required><button class=bigbtn>{icon("check",18)} Submit</button></form></div>""" if setting(c, 'manual_on') == '1' else '<div class=card>Manual deposit এখন বন্ধ আছে।</div>'
+            dtype = q.get("type", "")
+            pay_btns = f"""<div class=row style="margin:2px 0 12px">
+            <a class="btn bigbtn btn3" style="flex:1;min-width:140px" href="/deposit?type=auto">{icon("bolt",19)} Auto Pay</a>
+            <a class="btn bigbtn btng" style="flex:1;min-width:140px" href="/deposit?type=manual">{icon("card",19)} Manually Pay</a></div>"""
+            chosen = auto_card if dtype == "auto" else (manual_card if dtype == "manual" else "")
             body = f"""<div class=hero><div class=lab>বর্তমান ব্যালেন্স</div><div class=amt>{money(u['balance'])}</div>
             <div class=row><a class=gbtn href=/plan>{icon("crown",17)}Plan কিনো</a></div></div>
-            {auto_card}{manual_card}
+            {pay_btns}{chosen}
             <h3>Deposit History</h3>{hist or '<div class=card>এখনো deposit নেই</div>'}"""
             return self.send_html(page(c, "Deposit", body, u, "deposit", msg=msg, err=err))
         if p.startswith("/deposit/verify/"):
