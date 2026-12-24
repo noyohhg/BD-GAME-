@@ -16,7 +16,7 @@ link price, maintenance), Mini Bot status.
 
 **Telegram Mini Bot:** command dile notun page khule —
 `/start /app /create /sites /deposit /balance /admin`.
-Mini app theke auto login (initData verify). **Admin-er kono password nai** —
+**Registration/Login nai** — Mini Bot theke khulle auto login (initData verify), email/password login bondho. **Admin-er kono password nai** —
 Admin Panel shudhu mini bot theke `ADMIN_TELEGRAM_ID` mille khulbe,
 email/password diye admin login hobe na. Purono email/password admin
 account thakle server start-e tar password login bondho hoye data
