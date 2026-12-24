@@ -1063,6 +1063,10 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
         return self.redirect("/deposit?err=" + quote(r.get("msg") or "এখনো payment মেলেনি, কিছুক্ষণ পরে আবার VERIFY করো"))
 
     # ---------- POST ----------
+    def do_HEAD(self):
+        self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", "0"); self.end_headers()
+    def do_OPTIONS(self): self.send_html("405", 405)
     def do_PUT(self): self.send_html("405", 405)
     do_DELETE = do_PUT; do_PATCH = do_PUT
     def do_POST(self):
