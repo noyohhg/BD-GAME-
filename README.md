@@ -67,3 +67,7 @@ QuickPay Brand Key Admin Panel → Auto Deposit-e bosao (SMS Secret na).
   view-source-এ আসল HTML coding থাকে না; CSS/JS/ছবি ফাইল সরাসরি যায়।
 - Static hosting: HTML/CSS/JS/ছবি/font/media চলবে, PHP/server code চলবে না।
 - বটে `/cpanel` command আর /start-এ cPanel বাটন আছে।
+
+**Bot button colourful:** /start-এ blue/green/red (primary/success/danger) button + emoji,
+premium custom emoji icon; owner Premium na hole / purono app-e style na cholle
+plain emoji button diye auto fallback, message atke thakbe na.

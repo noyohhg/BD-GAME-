@@ -170,11 +170,32 @@ def ensure_tg_user(c, tg_id, name="", ref_code="", photo_url="", username=""):
     c.commit()
     return c.execute("SELECT * FROM users WHERE telegram_id=?", (tg_id,)).fetchone(), True
 
+# --- Colourful bot button: Telegram style primary=blue, success=green, danger=red.
+# Premium custom emoji icon (icon_custom_emoji_id) shudhu bot owner Premium hole /
+# Fragment username thakle kaj kore; na hole Telegram error dey — tai tg_send
+# prothome colourful+premium diye pathay, fail hole style/icon khule plain
+# emoji button diye abar pathay, message kokhono atke thakbe na.
+PREMIUM_EMOJI = {"diamond": "5368324170671202286", "check": "5920052658743283381"}
+def btn(text, style="primary", premium=None, **kw):
+    b = {"text": text, "style": style}
+    if premium and PREMIUM_EMOJI.get(premium): b["icon_custom_emoji_id"] = PREMIUM_EMOJI[premium]
+    b.update(kw); return b
+
+def tg_send(payload):
+    r = tg_api("sendMessage", payload)
+    if r.get("ok"): return r
+    plain = json.loads(json.dumps(payload))
+    plain["text"] = re.sub(r'<tg-emoji[^>]*>(.*?)</tg-emoji>', r'\1', plain.get("text", ""))
+    for row in ((plain.get("reply_markup") or {}).get("inline_keyboard") or []):
+        for b in row: b.pop("style", None); b.pop("icon_custom_emoji_id", None)
+    if plain != payload: return tg_api("sendMessage", plain)
+    return r
+
 def tg_notify(chat_id, text, kb=None):
     if not BOT_TOKEN or not chat_id: return
     payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
     if kb: payload["reply_markup"] = {"inline_keyboard": kb}
-    threading.Thread(target=lambda: tg_api("sendMessage", payload), daemon=True).start()
+    threading.Thread(target=lambda: tg_send(payload), daemon=True).start()
 
 def refer_reward(c, buyer, price):
     """Plan kinle referrer bonus pay: prothom plan-e fixed bonus + proti plan-e % commission.
@@ -1952,10 +1973,10 @@ class H(BaseHTTPRequestHandler):
                 cur = c.execute("INSERT INTO deposits(user_id,kind,method,amount,trx_id,created) VALUES(?,?,?,?,?,?)",
                           (u["id"], "manual", method, amount, trx, int(time.time())))
                 dep_id = cur.lastrowid; c.commit(); c.close()
-                kb = [[{"text": "Approve", "callback_data": f"dep_approve_{dep_id}"},
-                       {"text": "Reject", "callback_data": f"dep_reject_{dep_id}"}]]
+                kb = [[btn("✅ Approve", "success", "check", callback_data=f"dep_approve_{dep_id}"),
+                       btn("❌ Reject", "danger", callback_data=f"dep_reject_{dep_id}")]]
                 if PUBLIC_URL.startswith("https://"):
-                    kb.append([{"text": "Admin Panel খোলো", "web_app": {"url": PUBLIC_URL + "/admin?tab=deposits"}}])
+                    kb.append([btn("🛡️ Admin Panel খোলো", "primary", web_app={"url": PUBLIC_URL + "/admin?tab=deposits"})])
                 tg_notify(ADMIN_TG_ID,
                     f"<b>নতুন Manual Deposit</b>\nMember: {esc(u['name'] or 'Member')} (ID: {esc(u['telegram_id'] or u['id'])})\n"
                     f"Amount: <b>{money(amount)}</b> · {esc(method.title())}\nTrxID: <code>{esc(trx)}</code>\nDeposit #{dep_id}",
@@ -2152,22 +2173,22 @@ def bot_loop():
     if me.get("ok") and (me.get("result") or {}).get("username"):
         c = db(); set_setting(c, "bot_username", me["result"]["username"]); c.commit(); c.close()
     if PUBLIC_URL.startswith("https://"):
-        tg_api("setChatMenuButton", {"menu_button": {"type": "web_app", "text": "Open App",
+        tg_api("setChatMenuButton", {"menu_button": {"type": "web_app", "text": "🚀 Open App",
                                                      "web_app": {"url": PUBLIC_URL + "/"}}})
         tg_api("setMyCommands", {"commands": [
-            {"command": "start", "description": "শুরু করো"}, {"command": "app", "description": "Member Panel"},
-            {"command": "create", "description": "নতুন লিংক"}, {"command": "sites", "description": "আমার সাইট"},
-            {"command": "plan", "description": "Plan কিনো"}, {"command": "cpanel", "description": "cPanel বড় সাইট"},
-            {"command": "refer", "description": "Refer করে আয়"},
-            {"command": "deposit", "description": "ডিপোজিট"}, {"command": "balance", "description": "ব্যালেন্স"},
-            {"command": "admin", "description": "Admin Panel"}]})
+            {"command": "start", "description": "🚀 শুরু করো"}, {"command": "app", "description": "🏠 Member Panel"},
+            {"command": "create", "description": "➕ নতুন লিংক"}, {"command": "sites", "description": "🌐 আমার সাইট"},
+            {"command": "plan", "description": "👑 Plan কিনো"}, {"command": "cpanel", "description": "🖥️ cPanel বড় সাইট"},
+            {"command": "refer", "description": "🎁 Refer করে আয়"},
+            {"command": "deposit", "description": "💰 ডিপোজিট"}, {"command": "balance", "description": "💳 ব্যালেন্স"},
+            {"command": "admin", "description": "🛡️ Admin Panel"}]})
     offset = 0
-    pages = {"/start": ("/", "Member Panel খোলো"), "/app": ("/", "Member Panel খোলো"),
-             "/create": ("/create", "নতুন লিংক বানাও"), "/sites": ("/sites", "আমার সাইট"),
-             "/plan": ("/plan", "Plan কিনো"), "/cpanel": ("/cpanel", "cPanel খোলো"),
-             "/refer": ("/refer", "Refer Link দেখো"),
-             "/deposit": ("/deposit", "ডিপোজিট করো"), "/balance": ("/profile", "ব্যালেন্স দেখো"),
-             "/admin": ("/admin", "Admin Panel খোলো")}
+    pages = {"/start": ("/", "🏠 Member Panel খোলো"), "/app": ("/", "🏠 Member Panel খোলো"),
+             "/create": ("/create", "➕ নতুন লিংক বানাও"), "/sites": ("/sites", "🌐 আমার সাইট"),
+             "/plan": ("/plan", "👑 Plan কিনো"), "/cpanel": ("/cpanel", "🖥️ cPanel খোলো"),
+             "/refer": ("/refer", "🎁 Refer Link দেখো"),
+             "/deposit": ("/deposit", "💰 ডিপোজিট করো"), "/balance": ("/profile", "💳 ব্যালেন্স দেখো"),
+             "/admin": ("/admin", "🛡️ Admin Panel খোলো")}
     while True:
         try:
             r = tg_api("getUpdates", {"offset": offset, "timeout": 25})
@@ -2228,37 +2249,38 @@ def bot_loop():
                              if pi_bot["active"] else "Plan নেই — Plan কিনে hosting করো"))
                 c.close()
                 if missing and PUBLIC_URL.startswith("https://"):
-                    kb = [[{"text": f"Join: {ch['name']}", "url": ch["link"]}] for ch in missing]
-                    kb.append([{"text": "Join করেছি — Panel খোলো", "web_app": {"url": PUBLIC_URL + "/?recheck=1"}}])
-                    tg_api("sendMessage", {"chat_id": chat, "parse_mode": "HTML",
-                        "text": "<b>আগে Channel Join করো</b>\nনিচের channel গুলোতে join না করলে panel ব্যবহার করা যাবে না। Join করে Panel খোলো।",
+                    kb = [[btn(f"📢 Join: {ch['name']}", "primary", url=ch["link"])] for ch in missing]
+                    kb.append([btn("✅ Join করেছি — Panel খোলো", "success", "check", web_app={"url": PUBLIC_URL + "/?recheck=1"})])
+                    tg_send({"chat_id": chat, "parse_mode": "HTML",
+                        "text": "📢 <b>আগে Channel Join করো</b>\nনিচের channel গুলোতে join না করলে panel ব্যবহার করা যাবে না। Join করে Panel খোলো।",
                         "reply_markup": {"inline_keyboard": kb}}); continue
                 path, label = pages[cmd]
                 if cmd == "/admin" and str((m.get("from") or {}).get("id")) != str(ADMIN_TG_ID):
                     tg_api("sendMessage", {"chat_id": chat, "text": "Admin Panel শুধু Admin-এর জন্য।"}); continue
                 if not PUBLIC_URL.startswith("https://"):
                     tg_api("sendMessage", {"chat_id": chat, "text": "Server-এ PUBLIC_URL সেট করা নেই, Admin-কে বলো।"}); continue
-                kb = [[{"text": label, "web_app": {"url": PUBLIC_URL + path}}]]
+                kb = [[btn(label, "success", "check", web_app={"url": PUBLIC_URL + path})]]
                 if cmd in ("/start", "/app"):
-                    kb = [[{"text": "Member Panel", "web_app": {"url": PUBLIC_URL + "/"}},
-                           {"text": "নতুন লিংক", "web_app": {"url": PUBLIC_URL + "/create"}}],
-                          [{"text": "আমার সাইট", "web_app": {"url": PUBLIC_URL + "/sites"}},
-                           {"text": "Plan কিনো", "web_app": {"url": PUBLIC_URL + "/plan"}}],
-                          [{"text": "Auto Pay", "web_app": {"url": PUBLIC_URL + "/deposit?type=auto"}},
-                           {"text": "Manually Pay", "web_app": {"url": PUBLIC_URL + "/deposit?type=manual"}}],
-                          [{"text": "Refer আয়", "web_app": {"url": PUBLIC_URL + "/refer"}},
-                           {"text": "প্রোফাইল", "web_app": {"url": PUBLIC_URL + "/profile"}}],
-                          [{"text": "cPanel — বড় সাইট", "web_app": {"url": PUBLIC_URL + "/cpanel"}}]]
+                    kb = [[btn("🏠 Member Panel", "primary", web_app={"url": PUBLIC_URL + "/"}),
+                           btn("➕ নতুন লিংক", "success", web_app={"url": PUBLIC_URL + "/create"})],
+                          [btn("🌐 আমার সাইট", "success", web_app={"url": PUBLIC_URL + "/sites"}),
+                           btn("👑 Plan কিনো", "danger", "diamond", web_app={"url": PUBLIC_URL + "/plan"})],
+                          [btn("⚡ Auto Pay", "success", web_app={"url": PUBLIC_URL + "/deposit?type=auto"}),
+                           btn("💳 Manually Pay", "primary", web_app={"url": PUBLIC_URL + "/deposit?type=manual"})],
+                          [btn("🎁 Refer আয়", "danger", web_app={"url": PUBLIC_URL + "/refer"}),
+                           btn("👤 প্রোফাইল", "primary", web_app={"url": PUBLIC_URL + "/profile"})],
+                          [btn("🖥️ cPanel — বড় সাইট", "primary", web_app={"url": PUBLIC_URL + "/cpanel"})]]
                     if str((m.get("from") or {}).get("id")) == str(ADMIN_TG_ID):
-                        kb.append([{"text": "Admin Panel", "web_app": {"url": PUBLIC_URL + "/admin"}}])
+                        kb.append([btn("🛡️ Admin Panel", "danger", web_app={"url": PUBLIC_URL + "/admin"})])
                 nm = esc(((frm.get("first_name", "") + " " + frm.get("last_name", "")).strip()) or "Member")
                 if cmd in ("/start", "/app"):
-                    txt = (f"<b>Welcome, {nm}</b>\n<b>{esc(site_nm)}</b>\n{esc(welcome_txt)}\n\n"
-                           f"ব্যালেন্স: <b>{bal_txt}</b>\nPlan: <b>{esc(plan_txt)}</b>\n"
-                           "Registration লাগবে না — বাটনে চাপ দিলেই auto login, তোমার Telegram pic panel-এর উপরে দেখাবে।")
+                    txt = (f"✨ <b>Welcome, {nm}</b> ✨\n"
+                           f'<tg-emoji emoji-id="{PREMIUM_EMOJI["diamond"]}">💎</tg-emoji> <b>{esc(site_nm)}</b>\n{esc(welcome_txt)}\n\n'
+                           f"💰 ব্যালেন্স: <b>{bal_txt}</b>\n👑 Plan: <b>{esc(plan_txt)}</b>\n\n"
+                           "👇 নিচের রঙিন বাটনে চাপ দাও — Registration লাগবে না, auto login হয়ে যাবে।")
                 else:
-                    txt = f"<b>{esc(site_nm)}</b>\n{esc(label)} — বাটনে চাপ দাও।"
-                tg_api("sendMessage", {"chat_id": chat, "text": txt,
+                    txt = f"💎 <b>{esc(site_nm)}</b>\n{esc(label)} — বাটনে চাপ দাও 👇"
+                tg_send({"chat_id": chat, "text": txt,
                     "parse_mode": "HTML", "reply_markup": {"inline_keyboard": kb}})
         except Exception:
             time.sleep(3)
