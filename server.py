@@ -7,8 +7,11 @@ Full security: CSP/sandbox site, CSRF, session hash+expiry, rate limit, security
 Plan system: admin plan banay (name/price/days/site limit), member plan kine hosting kore.
 Deposit manual + QuickPay auto, balance diye plan kena.
 Admin Panel full control. Python stdlib + SQLite.
-Honest limit: browser-e page cholte HTML browser-e jetei hobe, view-source
-100% lukano jay na; encoded + right-click badha diye shohoj copy bondho.
+Site link (/s/<id>) mini-bot-er moto shudhu chhoto loader dey: view-source-e
+member-er coding thake na, loader server theke ekbar-baboharer token diye
+encoded chunk ene page banay.
+Honest limit: browser-e page cholte HTML browser-e jetei hobe, tai dokkho
+keu DevTools/Network diye ber korte parbe; view-source / shohoj copy bondho.
 """
 import os, sqlite3, hashlib, hmac, secrets, base64, json, time, re, html as htmlmod, math, contextvars
 import threading, urllib.request, urllib.error
@@ -508,6 +511,55 @@ document.querySelectorAll('form[method=post],form[method=POST]').forEach(functio
 var i=document.createElement('input');i.type='hidden';i.name='_csrf';i.value=m.content;f.appendChild(i);}});}})();</script></body></html>"""
 
 _rate = {}
+# --- Site loader token: /s/<id> shudhu loader, coding server theke encoded chunk-e ashe ---
+_used_nonces = {}
+def _loader_secret(c):
+    r = c.execute("SELECT v FROM settings WHERE k='loader_secret'").fetchone()
+    if r and r["v"]: return r["v"]
+    v = secrets.token_hex(32)
+    c.execute("INSERT OR REPLACE INTO settings VALUES('loader_secret',?)", (v,)); c.commit()
+    return v
+def _make_site_token(c, sid):
+    exp = int(time.time()) + 120
+    nonce = secrets.token_hex(12)
+    sig = hmac.new(_loader_secret(c).encode(), f"{sid}.{exp}.{nonce}".encode(), hashlib.sha256).hexdigest()[:40]
+    return f"{sid}.{exp}.{nonce}.{sig}"
+def _check_site_token(c, tok):
+    """Token thik + meyad ache + age babohar hoy ni hole sid, na hole None. Ekbar-i cholbe."""
+    try:
+        sid, exp, nonce, sig = str(tok or "").split(".")
+        exp = int(exp)
+    except Exception:
+        return None
+    now = int(time.time())
+    if exp < now or exp > now + 300: return None
+    expect = hmac.new(_loader_secret(c).encode(), f"{sid}.{exp}.{nonce}".encode(), hashlib.sha256).hexdigest()[:40]
+    if not hmac.compare_digest(sig, expect): return None
+    for k in [k for k, e in _used_nonces.items() if e < now]: _used_nonces.pop(k, None)
+    if nonce in _used_nonces: return None
+    _used_nonces[nonce] = exp
+    return sid
+def _encode_site(html_text, nonce):
+    """HTML-ke keystream diye XOR + base64, tarpor chunk ulta-palta kore sajano.
+    Loader ulto kore page banay. View-source / network-e asol coding dekha jay na."""
+    raw = html_text.encode()
+    key = hashlib.sha256(("site:" + nonce).encode()).digest()
+    enc = bytes(b ^ key[i % len(key)] for i, b in enumerate(raw))
+    b64 = base64.b64encode(enc).decode()
+    n = 8
+    size = max(1, (len(b64) + n - 1) // n)
+    chunks = [b64[i:i + size] for i in range(0, len(b64), size)] or [""]
+    order = list(range(len(chunks)))
+    # nonce theke deterministic shuffle, loader order array diye sajay
+    seed = int(hashlib.sha256(nonce.encode()).hexdigest()[:8], 16)
+    for i in range(len(order) - 1, 0, -1):
+        seed = (seed * 1103515245 + 12345) & 0x7fffffff
+        j = seed % (i + 1); order[i], order[j] = order[j], order[i]
+    shuffled = [chunks[order[i]] for i in range(len(chunks))]
+    # key ulto base64 kore alada field-e; loader soja kore ney
+    k = base64.b64encode(key).decode()[::-1]
+    return {"c": shuffled, "o": order, "k": k}
+
 class H(BaseHTTPRequestHandler):
     server_version = "Server"; sys_version = ""
     _csp = ("default-src 'self'; script-src 'self' 'unsafe-inline' https://telegram.org; "
@@ -546,9 +598,10 @@ class H(BaseHTTPRequestHandler):
         self.send_response(200); self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(b)))
         self.send_header("Cache-Control", "public, max-age=86400"); self.end_headers(); self.wfile.write(b)
-    def send_json(self, obj, code=200):
+    def send_json(self, obj, code=200, cors=False):
         b = json.dumps(obj, ensure_ascii=False).encode(); self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if cors: self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
     def user(self):
         tok = self.cookie_token()
@@ -629,15 +682,34 @@ class H(BaseHTTPRequestHandler):
             if not r: return self.send_html(page(c, "Not found", "<div class=card><h2>লিংক পাওয়া যায়নি / বন্ধ আছে</h2></div>"), 404)
             if not self.rate_ok("site", 300): return self.send_html("429", 429)
             c.execute("UPDATE sites SET views=views+1 WHERE id=?", (sid,)); c.commit()
+            # Mini-bot-er moto shudhu loader: view-source-e member-er coding nai.
+            # Loader ekbar-baboharer token diye server theke encoded chunk ene page banay.
             # Member-er HTML alada (opaque) origin-e cholbe: panel cookie/admin-e haat dite parbe na.
             self._csp = ("sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads; "
                          "default-src * data: blob: 'unsafe-inline' 'unsafe-eval'; frame-ancestors *")
-            enc = base64.b64encode(r["html"].encode()).decode()
-            html = f"""<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>
-<title>{esc(r['name'])}</title></head><body><script>
-document.addEventListener('contextmenu',e=>e.preventDefault());
-document.addEventListener('keydown',e=>{{if(e.key=='F12'||(e.ctrlKey&&['u','U','s','S'].includes(e.key)))e.preventDefault()}});
-var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d)));document.close();</script></body></html>"""
+            tok = _make_site_token(c, sid)
+            html = """<!doctype html><html><head><meta charset=utf-8>
+<meta name=viewport content='width=device-width,initial-scale=1'><title>Loading</title>
+<style>body{margin:0;font-family:sans-serif;background:#0b1020;color:#fff;display:flex;min-height:100vh;align-items:center;justify-content:center}
+.s{width:42px;height:42px;border:4px solid #ffffff33;border-top-color:#f5c542;border-radius:50%;animation:r .8s linear infinite}
+@keyframes r{to{transform:rotate(360deg)}}</style></head><body><div class=s></div><script>
+document.addEventListener('contextmenu',function(e){e.preventDefault()});
+document.addEventListener('keydown',function(e){if(e.key=='F12'||(e.ctrlKey&&['u','U','s','S'].includes(e.key)))e.preventDefault()});
+(function(){var _0x='__TOK__';
+fetch('/api/site-load',{method:'POST',headers:{'Content-Type':'application/json','X-Load':'1'},
+body:JSON.stringify({t:_0x})}).then(function(r){return r.json()}).then(function(j){
+if(!j||!j.c)throw 0;
+var _a=new Array(j.c.length);for(var i=0;i<j.c.length;i++)_a[j.o[i]]=j.c[i];
+var _b=atob(_a.join('')),_k=atob(j.k.split('').reverse().join('')),_o='';
+for(var i=0;i<_b.length;i++)_o+=String.fromCharCode(_b.charCodeAt(i)^_k.charCodeAt(i%_k.length));
+var _h=decodeURIComponent(escape(_o));
+var _g="<scr"+"ipt>document.addEventListener('contextmenu',function(e){e.preventDefault()});"+
+"document.addEventListener('keydown',function(e){if(e.key=='F12'||(e.ctrlKey&&['u','U','s','S'].includes(e.key)))e.preventDefault()});</scr"+"ipt>";
+if(/<head[^>]*>/i.test(_h))_h=_h.replace(/<head[^>]*>/i,function(m){return m+_g});
+else _h=_g+_h;
+document.open();document.write(_h);document.close();
+}).catch(function(){document.body.innerHTML='<p style="padding:20px">Page load hoy ni, abar cheshta koro.</p>'});
+})();</script></body></html>""".replace("__TOK__", tok)
             c.close(); return self.send_html(html)
         if p == "/logout": return self.redirect("/", "token=; Path=/; Max-Age=0; SameSite=Lax")
         if p in ("/", "/sites", "/create", "/deposit", "/profile", "/plan", "/refer") and not u:
@@ -1093,18 +1165,41 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
     def do_HEAD(self):
         self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", "0"); self.end_headers()
-    def do_OPTIONS(self): self.send_html("405", 405)
+    def do_OPTIONS(self):
+        # Sandbox (opaque origin) loader-er fetch-er preflight
+        if urlparse(self.path).path == "/api/site-load":
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "POST")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Load")
+            self.send_header("Access-Control-Max-Age", "600")
+            self.send_header("Content-Length", "0"); self.end_headers(); return
+        self.send_html("405", 405)
     def do_PUT(self): self.send_html("405", 405)
     do_DELETE = do_PUT; do_PATCH = do_PUT
     def do_POST(self):
         p = urlparse(self.path).path; raw = self.raw_body(); c = db(); u = self.user()
         _csrf_ctx.set(self.cookie_token())
         if raw == b"__TOO_BIG__": return self.send_html("413 — file onek boro", 413)
-        if p not in ("/quickpay/callback", "/api/tg-login"):
+        if p not in ("/quickpay/callback", "/api/tg-login", "/api/site-load"):
             if not self.rate_ok("post", 120): return self.send_html("429", 429)
             f0 = self.form(raw)
             if not u or not hmac.compare_digest(str(f0.get("_csrf", "")), csrf_token()):
                 return self.send_html(page(c, "Security", "<div class=card><h2>আবার চেষ্টা করো</h2><p class=small>Page reload করে আবার করো।</p></div>", u), 403)
+        if p == "/api/site-load":
+            # Loader-er encoded chunk: ekbar-baboharer token chara coding jabe na.
+            if not self.rate_ok("siteload", 300): return self.send_json({"ok": False}, 429, cors=True)
+            if self.headers.get("X-Load") != "1": return self.send_json({"ok": False}, 403, cors=True)
+            try: tok = json.loads(raw.decode()).get("t", "")
+            except Exception: tok = ""
+            sid = _check_site_token(c, tok)
+            if not sid: c.close(); return self.send_json({"ok": False}, 403, cors=True)
+            r = c.execute("""SELECT s.html FROM sites s JOIN users u ON u.id=s.user_id
+                             WHERE s.id=? AND s.enabled=1 AND u.banned=0""", (sid,)).fetchone()
+            if not r: c.close(); return self.send_json({"ok": False}, 404, cors=True)
+            nonce = tok.split(".")[2]
+            payload = _encode_site(r["html"], nonce); payload["ok"] = True
+            c.close(); return self.send_json(payload, cors=True)
         if p == "/quickpay/callback":
             if not self.rate_ok("callback", 120): return self.send_json({"ok": False}, 429)
             key = setting(c, "quickpay_brand_key")
