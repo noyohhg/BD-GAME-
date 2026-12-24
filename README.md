@@ -1,7 +1,13 @@
 # HTML Hosting + Telegram Mini Bot
 
-Member HTML paste/upload kore nijer link `/s/<id>` pay, coding server-e thake
-(encoded kore pathano hoy, view-source-e asol HTML shohoje dekha jay na).
+Member HTML paste kore link `/s/<id>`, ar **All Coding Hosting**-e ZIP ba
+HTML/CSS/JS/PHP/Python/chhobi sob coding file upload kore link `/h/<id>/` pay
+(khali HTML na). Coding server-e thake, HTML loader diye jay — view-source-e
+asol HTML shohoje dekha jay na. All Coding Hosting-e cPanel nai; cPanel-er
+jonno member panel-e **alada cPanel button** (Home/My Sites/Profile/drawer/bot),
+cPanel plan-e thaklei khulbe. Honest limit: static hosting — HTML/CSS/JS site
+cholbe, PHP/Python server code file hishebe thakbe, run hobe na, public
+link-e server-code source-o deya hobe na.
 
 **Design:** sada (white) design, rongin gradient button, side drawer menu,
 bottom-e shudhu Home + Menu, emoji nai (SVG icon), bKash/Nagad/Rocket asol logo pic.

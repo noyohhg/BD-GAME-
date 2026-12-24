@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """HTML Hosting + Telegram Mini Bot.
-Member HTML paste/upload kore link /s/<id> pay, coding server-e thake.
+Member HTML paste kore link /s/<id>, ar ZIP/sob coding file upload kore
+all-coding hosting link /h/<id>/ pay, coding server-e thake. cPanel alada button/page.
 White design, colourful button, side drawer, bottom Home+Menu, SVG icon, real pay logo.
 Refer system, force channel join, manual deposit-e Admin bot-e message + Approve/Reject.
 Full security: panel shudhu Telegram Mini Bot initData diye khule — Chrome-e
@@ -40,7 +41,7 @@ QUICKPAY_URL = os.environ.get("QUICKPAY_URL", "https://web-production-03820eb5.u
 SESSION_TTL = 12 * 3600
 
 DEFAULTS = {
-    "site_name": "HTML Hosting", "welcome": "HTML দাও, নিজের লিংক নাও। কোডিং সার্ভারেই থাকবে।",
+    "site_name": "HTML Hosting", "welcome": "সব coding hosting করো, নিজের লিংক নাও। কোডিং সার্ভারেই থাকবে।",
     "announcement": "", "max_html_kb": "512",
     "manual_on": "1", "auto_on": "1", "maintenance": "0",
     "bkash_number": "", "nagad_number": "", "rocket_number": "",
@@ -92,6 +93,10 @@ def db():
         if col.split()[0] not in scols: c.execute(f"ALTER TABLE plan_sales ADD COLUMN {col}")
     c.execute("""CREATE TABLE IF NOT EXISTS cpanel_projects(id TEXT PRIMARY KEY,user_id INT,name TEXT,
         views INT DEFAULT 0,created INT,enabled INT DEFAULT 1)""")
+    kcols = [r[1] for r in c.execute("PRAGMA table_info(cpanel_projects)")]
+    if "kind" not in kcols:
+        # kind='cpanel' = cPanel site, kind='hosting' = all-coding hosting (cPanel chara)
+        c.execute("ALTER TABLE cpanel_projects ADD COLUMN kind TEXT DEFAULT 'cpanel'")
     c.execute("""CREATE TABLE IF NOT EXISTS cpanel_files(id INTEGER PRIMARY KEY,project_id TEXT,user_id INT,
         path TEXT,content BLOB,size INT DEFAULT 0,is_dir INT DEFAULT 0,updated INT,
         UNIQUE(project_id,path))""")
@@ -448,7 +453,7 @@ def page(c, title, body, u=None, active="home", admin=False, msg="", err=""):
     name = esc(setting(c, "site_name"))
     ann = setting(c, "announcement")
     menu_items = [("/", "home", "i6", "হোম", "home"), ("/sites", "globe", "i2", "আমার সাইট", "sites"),
-                  ("/create", "plus", "i3", "নতুন লিংক", "create"),
+                  ("/create", "globe", "i1", "All Coding Hosting", "create"),
                   ("/cpanel", "server", "i3", "cPanel — বড় সাইট", "cpanel"),
                   ("/plan", "crown", "i1", "Plan", "plan"),
                   ("/refer", "gift", "i5", "Refer / আয় করো", "refer"),
@@ -491,6 +496,35 @@ document.querySelectorAll('form[method=post],form[method=POST]').forEach(functio
 var i=document.createElement('input');i.type='hidden';i.name='_csrf';i.value=m.content;f.appendChild(i);}});}})();
 var mb=document.getElementById('menuBtn');if(mb)mb.onclick=function(e){{e.preventDefault();document.getElementById('drawer').classList.add('open');}};
 function copyTxt(t){{navigator.clipboard&&navigator.clipboard.writeText(t);alert('Copy hoyeche: '+t);}}
+function _b64(buf){{var b=new Uint8Array(buf),s='';for(var i=0;i<b.length;i+=8192)s+=String.fromCharCode.apply(null,b.subarray(i,i+8192));return btoa(s);}}
+async function hostingCreate(btn){{
+  var box=btn.closest('.hostbox'),msg=box.querySelector('.hmsg');
+  var name=(box.querySelector('.hname').value||'').trim();
+  var files=[].slice.call(box.querySelector('.hfiles').files||[]);
+  if(!name){{msg.textContent='আগে সাইটের নাম দাও।';return;}}
+  if(!files.length){{msg.textContent='ZIP বা coding ফাইল সিলেক্ট করো।';return;}}
+  var total=files.reduce(function(a,f){{return a+f.size;}},0);
+  if(total>11*1024*1024){{msg.textContent='মোট 11 MB-এর বেশি হবে না।';return;}}
+  btn.disabled=true;msg.style.color='';msg.textContent='Upload হচ্ছে...';
+  try{{
+    var payload;
+    if(files.length==1&&/[.]zip$/i.test(files[0].name)){{
+      payload={{name:name,zip:true,data:_b64(await files[0].arrayBuffer())}};
+    }}else{{
+      var arr=[];
+      for(var i=0;i<files.length;i++)arr.push({{path:files[i].webkitRelativePath||files[i].name,
+        data:_b64(await files[i].arrayBuffer())}});
+      payload={{name:name,files:arr}};
+    }}
+    var csrf=(document.querySelector('meta[name=csrf]')||{{}}).content||'';
+    var r=await fetch('/hosting/create',{{method:'POST',
+      headers:{{'Content-Type':'application/json','X-CSRF':csrf}},body:JSON.stringify(payload)}});
+    var j=await r.json().catch(function(){{return {{}};}});
+    if(!r.ok||!j.ok)throw new Error(j.msg||'Hosting হয়নি, আবার চেষ্টা করো।');
+    msg.textContent='হয়ে গেছে! লিংক: '+j.link;
+    setTimeout(function(){{location.href='/sites?msg='+encodeURIComponent('All Coding Hosting তৈরি: '+j.link);}},900);
+  }}catch(e){{msg.style.color='#be123c';msg.textContent=e.message;btn.disabled=false;}}
+}}
 </script></body></html>"""
 
 ADMIN_CSS = """
@@ -627,7 +661,7 @@ def cpanel_page(c, u, title, body, tab="home", msg="", err="", pid=""):
     menu += link("/cpanel#create", "plus", "i3", "নতুন সাইট তৈরি", "create")
     # Prottek site-er File Manager side menu-te alada button
     try:
-        projects = c.execute("SELECT id,name,enabled FROM cpanel_projects WHERE user_id=? ORDER BY created DESC LIMIT 20",
+        projects = c.execute("SELECT id,name,enabled FROM cpanel_projects WHERE user_id=? AND COALESCE(kind,'cpanel')='cpanel' ORDER BY created DESC LIMIT 20",
                              (u["id"],)).fetchall() if u else []
     except Exception:
         projects = []
@@ -770,10 +804,21 @@ def _encode_site(html_text, nonce):
 
 
 # ---------- cPanel (multi-file boro site hosting) ----------
-CPANEL_EXT = {"html","htm","css","js","mjs","json","txt","xml","svg","png","jpg","jpeg","gif",
-              "webp","ico","avif","woff","woff2","ttf","otf","eot","mp3","mp4","webm","ogg",
-              "wav","pdf","md","map","csv","wasm"}
-CPANEL_TEXT_EXT = {"html","htm","css","js","mjs","json","txt","xml","svg","md","csv","map"}
+# All coding hosting: khali HTML na, sob dhoroner coding/static file cholbe.
+CPANEL_EXT = {"html","htm","xhtml","css","scss","sass","less","js","mjs","cjs","ts","tsx","jsx",
+              "vue","svelte","json","jsonc","txt","xml","svg","png","jpg","jpeg","gif","webp","ico",
+              "avif","bmp","tif","tiff","heic","woff","woff2","ttf","otf","eot","mp3","mp4","webm",
+              "ogg","wav","m4a","mov","pdf","md","map","csv","tsv","wasm","php","py","rb","go","java",
+              "c","h","cpp","cc","hpp","cs","swift","kt","kts","rs","sh","bash","zsh","bat","cmd","ps1",
+              "sql","yml","yaml","toml","ini","cfg","conf","properties","gradle","dart","lua","pl","r",
+              "asp","aspx","jsp","erb","twig","ejs","hbs","lock","gitignore","dockerignore","editorconfig",
+              "zip","rar","7z","tar","gz","doc","docx","xls","xlsx","ppt","pptx","odt","apk","bin","dat"}
+CPANEL_TEXT_EXT = {"html","htm","css","scss","sass","less","js","mjs","cjs","ts","tsx","jsx","vue",
+                   "svelte","json","txt","xml","svg","md","csv","map","php","py","rb","go","java","c",
+                   "cpp","cs","swift","kt","rs","sh","sql","yml","yaml","toml","ini","cfg","dart","lua"}
+# Server code static hosting-e run hobe na; public link-e source-o deya hobe na.
+SERVER_CODE_EXT = {"php","py","rb","go","java","c","cpp","cc","cs","swift","kt","rs","sh","bash",
+                   "bat","cmd","ps1","pl","asp","aspx","jsp","erb","twig","sql"}
 def fmt_bytes(n):
     n = float(n or 0)
     for unit in ("B", "KB", "MB", "GB"):
@@ -792,8 +837,12 @@ def clean_rel_path(raw, allow_empty=False):
         parts.append(part[:80])
     return "/".join(parts) if parts else None
 def cpanel_ext_ok(path):
-    ext = path.rsplit(".", 1)[-1].lower() if "." in path.rsplit("/", 1)[-1] else ""
-    return ext in CPANEL_EXT
+    base = path.rsplit("/", 1)[-1]
+    if "." not in base: return True  # LICENSE, Dockerfile, Makefile dhoroner file
+    return base.rsplit(".", 1)[-1].lower() in CPANEL_EXT
+def file_ext(path):
+    base = path.rsplit("/", 1)[-1]
+    return base.rsplit(".", 1)[-1].lower() if "." in base else ""
 def cpanel_access(c, u):
     """Admin sobsomoy; member-er active plan-e cPanel ON thaklei khulbe."""
     return bool(u) and (is_admin(u) or plan_info(c, u)["cpanel"])
@@ -927,7 +976,8 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         uq = urlparse(self.path); p = uq.path; q = {k: v[0] for k, v in parse_qs(uq.query).items()}
         _csrf_ctx.set(self.cookie_token())
-        if p.startswith("/.") or p.endswith((".py", ".db", ".env", ".sqlite", ".bak", ".zip")) or \
+        if p.startswith("/.") or p.endswith((".py", ".db", ".env", ".sqlite", ".bak")) or \
+           (p.endswith(".zip") and not p.endswith("/export.zip")) or \
            p in ("/server.py", "/Dockerfile", "/railway.json"):
             return self.send_html("403", 403)
         c = db(); u = self.user()
@@ -976,12 +1026,16 @@ class H(BaseHTTPRequestHandler):
             owner = {k: proj[k] for k in ("plan_id","plan_name","plan_until","plan_sites",
                                           "plan_cpanel","plan_storage_mb")}
             owner["telegram_id"] = proj["owner_tg"]
-            if not cpanel_access(c, owner):
-                return self.send_html(gate_html(c, "এই সাইটের plan-এর মেয়াদ শেষ / cPanel বন্ধ আছে।"), 403)
+            kind = proj["kind"] or "cpanel"
+            # All-coding hosting-e cPanel lage na, active plan-i jothesto.
+            allowed = cpanel_access(c, owner) if kind == "cpanel" else \
+                (str(owner["telegram_id"]) == str(ADMIN_TG_ID) or plan_info(c, owner)["active"])
+            if not allowed:
+                return self.send_html(gate_html(c, "এই সাইটের plan-এর মেয়াদ শেষ / hosting বন্ধ আছে।"), 403)
             if not self.rate_ok("site", 600): return self.send_html("429", 429)
             want = clean_rel_path(fpath, allow_empty=True)
             if want is None: return self.send_html(gate_html(c, "ভুল লিংক।"), 404)
-            candidates = [want] if want else ["index.html", "index.htm"]
+            candidates = [want] if want else ["index.html", "index.htm", "index.php"]
             if want and "." not in want.rsplit("/", 1)[-1]:
                 candidates += [want + "/index.html", want + ".html"]
             row = None
@@ -989,8 +1043,28 @@ class H(BaseHTTPRequestHandler):
                 row = c.execute("SELECT * FROM cpanel_files WHERE project_id=? AND path=? AND is_dir=0",
                                 (pid, cand)).fetchone()
                 if row: want = cand; break
+            if not row and not want:
+                # index na thakle: ekta file hole setai, na hole file list page.
+                allf = c.execute("SELECT path,size FROM cpanel_files WHERE project_id=? AND is_dir=0 ORDER BY path",
+                                 (pid,)).fetchall()
+                if len(allf) == 1:
+                    want = allf[0]["path"]
+                    row = c.execute("SELECT * FROM cpanel_files WHERE project_id=? AND path=? AND is_dir=0",
+                                    (pid, want)).fetchone()
+                elif allf:
+                    lis = "".join(f'<li><a href="{quote(r["path"])}">{esc(r["path"])}</a> '
+                                  f'<span style="color:#888">{fmt_bytes(r["size"])}</span></li>' for r in allf)
+                    c.close()
+                    return self.send_html("<!doctype html><meta charset=utf-8>"
+                        "<meta name=viewport content='width=device-width,initial-scale=1'>"
+                        f"<title>{esc(proj['name'])}</title><body style='font-family:sans-serif;margin:28px'>"
+                        f"<h2>{esc(proj['name'])}</h2><ul>{lis}</ul></body>")
             if not row:
                 return self.send_html(gate_html(c, "ফাইল পাওয়া যায়নি: " + (want or "index.html")), 404)
+            if file_ext(want) in SERVER_CODE_EXT:
+                c.close()
+                return self.send_html(gate_html(c, "এটা server code (PHP/Python ইত্যাদি) — এই static hosting-এ run হবে না। "
+                                                   "HTML/CSS/JS সাইট চলবে, server code ফাইল হিসেবে থাকবে।"))
             self._csp = ("sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads; "
                          "default-src * data: blob: 'unsafe-inline' 'unsafe-eval'; frame-ancestors *")
             if want.lower().endswith((".html", ".htm")):
@@ -1002,14 +1076,20 @@ class H(BaseHTTPRequestHandler):
             if want.lower().endswith(".js"): ctype = "text/javascript"
             elif want.lower().endswith(".css"): ctype = "text/css"
             elif want.lower().endswith(".svg"): ctype = "image/svg+xml"
-            c.close(); return self.send_bytes(data, ctype, cache=60)
+            dl = want.rsplit("/", 1)[-1] if file_ext(want) in \
+                {"zip","rar","7z","tar","gz","doc","docx","xls","xlsx","ppt","pptx","odt","apk","bin"} else ""
+            c.close(); return self.send_bytes(data, ctype, cache=60, download_name=dl)
         if p == "/logout": return self.redirect("/", "token=; Path=/; Max-Age=0; SameSite=Lax")
         if not u and (p in ("/", "/sites", "/create", "/deposit", "/profile", "/plan", "/refer", "/admin", "/cpanel")
                       or p.startswith(("/edit/", "/cpanel/")) or p.startswith("/deposit/verify/")):
             # Telegram chara Chrome-e panel khulbe na, coding-o jabe na.
             return self.need_login(c)
         if p == "/":
-            sites = c.execute("SELECT COUNT(*) n,COALESCE(SUM(views),0) v FROM sites WHERE user_id=?", (u["id"],)).fetchone()
+            sites = c.execute("""SELECT (SELECT COUNT(*) FROM sites WHERE user_id=?) +
+                (SELECT COUNT(*) FROM cpanel_projects WHERE user_id=?) n,
+                (SELECT COALESCE(SUM(views),0) FROM sites WHERE user_id=?) +
+                (SELECT COALESCE(SUM(views),0) FROM cpanel_projects WHERE user_id=?) v""",
+                (u["id"], u["id"], u["id"], u["id"])).fetchone()
             dep = c.execute("SELECT COALESCE(SUM(amount),0) t FROM deposits WHERE user_id=? AND credited=1", (u["id"],)).fetchone()["t"]
             pi = plan_info(c, u); adm = is_admin(u)
             can_host = adm or pi["active"]
@@ -1017,7 +1097,16 @@ class H(BaseHTTPRequestHandler):
                          else ("Lifetime" if pi["active"] else "নেই")))
             plan_sub = ("সব খোলা" if adm else (esc(pi["name"]) + " plan" if pi["active"] else "Plan কিনো"))
             if can_host:
-                create_card = f"""<div class=card><div class=sec><div class="ic i1">{icon("plus",18)}</div><h3>নতুন সাইট তৈরি করুন</h3></div>
+                create_card = f"""<div class=card hostbox><div class=sec><div class="ic i1">{icon("globe",18)}</div><h3>All Coding Hosting — নতুন সাইট</h3></div>
+            <p class=small>খালি HTML না — <b>সব coding hosting</b> হবে: ZIP দিলে ভিতরের HTML/CSS/JS/PHP/Python/ছবি সব ফাইল বসবে, অথবা অনেক ফাইল একসাথে সিলেক্ট করো।</p>
+            <label>সাইটের নাম</label><input class=hname required placeholder="যেমন: My Website">
+            <div class=upload onclick="this.parentNode.querySelector('.hfiles').click()"><b>{icon("archive",18)} ZIP / সব Coding ফাইল আপলোড</b><span class=hfname>ট্যাপ করে ZIP বা ফাইল সিলেক্ট করো (মোট সর্বোচ্চ 11 MB)</span></div>
+            <input type=file class=hfiles multiple style="display:none"
+              onchange="this.parentNode.querySelector('.hfname').textContent=[].slice.call(this.files).map(function(f){{return f.name;}}).join(', ')">
+            <button class=bigbtn onclick="hostingCreate(this)">{icon("bolt",18)} Hosting করে লিংক তৈরি করুন</button>
+            <div class="small hmsg" style="margin-top:8px"></div>
+            <p class=small>HTML/CSS/JS সাইট লিংকে চলবে। PHP/Python-এর মতো server code ফাইল হিসেবে থাকবে, এই static hosting-এ run হবে না।</p></div>
+            <div class=card><div class=sec><div class="ic i3">{icon("plus",18)}</div><h3>এক পেজের HTML লিংক</h3></div>
             <form method=post action=/create>
             <label>সাইটের নাম</label><input name=name required placeholder="যেমন: My Game Page">
             <div class=seg><button type=button class=act id=segUp onclick="segMode(1)">HTML ফাইল আপলোড</button>
@@ -1030,7 +1119,7 @@ class H(BaseHTTPRequestHandler):
             document.getElementById('upBox').style.display=up?'block':'none';document.getElementById('html').style.display=up?'none':'block';}}</script>"""
             else:
                 create_card = f"""<div class=plancard hot><div class=pname>{icon("crown",18)}Hosting করতে Plan লাগবে</div>
-            <p class=small style="color:#5b6b8c">{'তোমার plan-এর মেয়াদ শেষ।' if pi['name'] else 'এখনো কোনো plan কেনা হয়নি।'} Plan কিনলেই HTML hosting করে নিজের লিংক বানাতে পারবে।</p>
+            <p class=small style="color:#5b6b8c">{'তোমার plan-এর মেয়াদ শেষ।' if pi['name'] else 'এখনো কোনো plan কেনা হয়নি।'} Plan কিনলেই সব coding hosting করে নিজের লিংক বানাতে পারবে।</p>
             <a class="btn bigbtn" href=/plan>{icon("crown",18)} Plan দেখো ও কিনো</a></div>"""
             body = f"""<div class=hero><div class=lab>আমার ব্যালেন্স</div><div class=amt>{money(u['balance'])}</div>
             <div class=row><a class=wbtn href=/deposit>{icon("plus",17)}ডিপোজিট</a><a class=gbtn href=/plan>{icon("crown",17)}Plan</a></div></div>
@@ -1039,9 +1128,7 @@ class H(BaseHTTPRequestHandler):
             <div class=stat><div class="ic i2">{icon("eye",19)}</div><b>{sites['v']:,}</b><span>মোট ভিউ</span></div>
             <div class=stat><div class="ic i1">{icon("crown",19)}</div><b>{plan_stat}</b><span>{plan_sub}</span></div></div>
             {create_card}
-            <div class=plancard><div class=pname>{icon("server",18)}cPanel — বড় সাইট hosting</div>
-            <p class=small>{'File Manager-এ index.html, CSS, JS, ছবি, folder, ZIP — সব আপলোড করে বড় সাইট চালাও।' if (adm or pi['cpanel']) else 'cPanel এখন Lock আছে। cPanel-ওয়ালা plan কিনলেই File Manager খুলবে, বড় সাইট hosting করতে পারবে।'}</p>
-            <a class="btn bigbtn {'btn3' if (adm or pi['cpanel']) else 'btng'}" href=/cpanel>{icon("server" if (adm or pi['cpanel']) else "lock",18)} {'cPanel খোলো' if (adm or pi['cpanel']) else 'cPanel Lock — Plan দেখো'}</a></div>
+            <a class="btn bigbtn {'btn3' if (adm or pi['cpanel']) else 'btng'}" href=/cpanel style="margin:11px 0">{icon("server" if (adm or pi['cpanel']) else "lock",19)} {'cPanel খোলো — File Manager' if (adm or pi['cpanel']) else 'cPanel (Lock) — Plan দেখো'}</a>
             <div class=plancard><div class=pname>{icon("gift",18)}Refer করে আয় করো</div>
             <p class=small>বন্ধুকে refer link দাও। সে plan কিনলেই তুমি bonus + commission পাবে।</p>
             <a class="btn bigbtn btnp" href=/refer>{icon("share",18)} আমার Refer Link</a></div>"""
@@ -1106,8 +1193,8 @@ class H(BaseHTTPRequestHandler):
                 <div class=pprice>{money(pl['price'])}<span> / {pl['days']} দিন</span></div>
                 <div class=pfeat>{icon("check",16)}{'Unlimited' if not pl['site_limit'] else pl['site_limit']}টা সাইট hosting</div>
                 <div class=pfeat>{icon("check",16)}{pl['days']} দিন মেয়াদ{', মেয়াদ থাকলে দিন যোগ হবে' if pi['active'] else ''}</div>
-                <div class=pfeat>{icon("check",16)}নিজের লিংক, কোডিং সার্ভারে থাকবে</div>
-                {'<div class=pfeat>' + icon("server",16) + 'cPanel — বড় সাইট, File Manager, Storage ' + ('Unlimited' if not pl['storage_mb'] else str(pl['storage_mb']) + ' MB') + '</div>' if pl['cpanel'] else '<div class=pfeat>' + icon("lock",16) + 'cPanel নেই (শুধু এক ফাইলের লিংক)</div>'}
+                <div class=pfeat>{icon("check",16)}All Coding Hosting — ZIP/সব ফাইল, নিজের লিংক</div>
+                {'<div class=pfeat>' + icon("server",16) + 'cPanel — বড় সাইট, File Manager, Storage ' + ('Unlimited' if not pl['storage_mb'] else str(pl['storage_mb']) + ' MB') + '</div>' if pl['cpanel'] else '<div class=pfeat>' + icon("lock",16) + 'cPanel নেই (All Coding Hosting চলবে)</div>'}
                 {btn}</div>"""
             body = f"""<div class=hero><div class=lab>আমার ব্যালেন্স</div><div class=amt>{money(u['balance'])}</div>
             <div class=row><a class=wbtn href=/deposit>{icon("plus",17)}ডিপোজিট</a></div></div>
@@ -1116,17 +1203,38 @@ class H(BaseHTTPRequestHandler):
         if p == "/sites":
             sites = c.execute("SELECT * FROM sites WHERE user_id=? ORDER BY created DESC", (u["id"],)).fetchall()
             items = ""
-            for s in sites:
-                link = (PUBLIC_URL or "") + f"/s/{s['id']}"
-                items += f"""<div class=card><div class=row><b>{esc(s['name'])}</b>
-                <span class="badge {'on' if s['enabled'] else 'off'}">{'ON' if s['enabled'] else 'OFF'}</span>
-                <span class=small>{icon("eye",15)} {s['views']}</span></div>
-                <div class=mono><a href=/s/{s['id']} target=_blank>{esc(link)}</a></div>
+            for pr in c.execute("""SELECT * FROM cpanel_projects WHERE user_id=?
+                                   AND COALESCE(kind,'cpanel')='hosting' ORDER BY created DESC""",
+                                (u["id"],)).fetchall():
+                nf = c.execute("SELECT COUNT(*) n,COALESCE(SUM(size),0) t FROM cpanel_files WHERE project_id=? AND is_dir=0",
+                               (pr["id"],)).fetchone()
+                link = (PUBLIC_URL or "") + f"/h/{pr['id']}/"
+                items += f"""<div class=card><div class=row><b>{esc(pr['name'])}</b>
+                <span class="badge {'on' if pr['enabled'] else 'off'}">{'ON' if pr['enabled'] else 'OFF'}</span>
+                <span class=badge style="background:#e0e7ff;color:#3730a3">All Coding</span>
+                <span class=small>{nf['n']} ফাইল · {fmt_bytes(nf['t'])} · {icon("eye",15)} {pr['views']}</span></div>
+                <div class=mono><a href=/h/{pr['id']}/ target=_blank>{esc(link)}</a></div>
                 <div class=row><button class=btn2 onclick="copyTxt('{esc(link)}')">{icon("copy",16)}Copy Link</button>
-                <a class="btn btng" href=/edit/{s['id']}>{icon("edit",16)}Edit</a>
-                <form class=inline method=post action=/toggle/{s['id']}><button class=btns>{'OFF করো' if s['enabled'] else 'ON করো'}</button></form>
-                <form class=inline method=post action=/delete/{s['id']} onsubmit="return confirm('Delete hobe?')"><button class=btnr>{icon("trash",16)}Delete</button></form></div></div>"""
-            return self.send_html(page(c, "My Sites", "<h2>আমার সাইট</h2>" + (items or "<div class=card>এখনো সাইট নেই। <a href=/create>তৈরি করো</a></div>"), u, "sites", msg=msg, err=err))
+                <a class="btn btng" href=/hosting/{pr['id']}/export.zip>{icon("archive",16)}ZIP Download</a>
+                <form class=inline method=post action=/hosting/{pr['id']}/toggle><button class=btns>{'OFF করো' if pr['enabled'] else 'ON করো'}</button></form>
+                <form class=inline method=post action=/hosting/{pr['id']}/delete onsubmit="return confirm('Site + sob file delete hobe?')"><button class=btnr>{icon("trash",16)}Delete</button></form></div></div>"""
+            for s_ in sites:
+                link = (PUBLIC_URL or "") + f"/s/{s_['id']}"
+                items += f"""<div class=card><div class=row><b>{esc(s_['name'])}</b>
+                <span class="badge {'on' if s_['enabled'] else 'off'}">{'ON' if s_['enabled'] else 'OFF'}</span>
+                <span class=small>{icon("eye",15)} {s_['views']}</span></div>
+                <div class=mono><a href=/s/{s_['id']} target=_blank>{esc(link)}</a></div>
+                <div class=row><button class=btn2 onclick="copyTxt('{esc(link)}')">{icon("copy",16)}Copy Link</button>
+                <a class="btn btng" href=/edit/{s_['id']}>{icon("edit",16)}Edit</a>
+                <form class=inline method=post action=/toggle/{s_['id']}><button class=btns>{'OFF করো' if s_['enabled'] else 'ON করো'}</button></form>
+                <form class=inline method=post action=/delete/{s_['id']} onsubmit="return confirm('Delete hobe?')"><button class=btnr>{icon("trash",16)}Delete</button></form></div></div>"""
+            pi_s = plan_info(c, u)
+            cp_btn = (f'<a class="btn bigbtn btn3" href=/cpanel style="margin:4px 0 11px">{icon("server",19)} cPanel খোলো — File Manager</a>'
+                      if (is_admin(u) or pi_s["cpanel"]) else
+                      f'<a class="btn bigbtn btng" href=/cpanel style="margin:4px 0 11px">{icon("lock",19)} cPanel (Lock) — Plan দেখো</a>')
+            return self.send_html(page(c, "My Sites", "<h2>আমার সাইট</h2>" + cp_btn +
+                (items or "<div class=card>এখনো সাইট নেই। <a href=/create>তৈরি করো</a></div>"),
+                u, "sites", msg=msg, err=err))
         if p == "/create" or p.startswith("/edit/"):
             s = None
             if p.startswith("/edit/"):
@@ -1139,7 +1247,16 @@ class H(BaseHTTPRequestHandler):
                 n = c.execute("SELECT COUNT(*) n FROM sites WHERE user_id=?", (u["id"],)).fetchone()["n"]
                 if pi["sites"] and n >= pi["sites"]:
                     return self.redirect("/plan?err=" + quote(f"তোমার plan-এ {pi['sites']}টা সাইটের limit শেষ, বড় plan কিনো"))
-            body = f"""<div class=card><h2>{'Edit' if s else 'নতুন লিংক'}</h2>
+            host_box = "" if s else f"""<div class=card hostbox><div class=sec><div class="ic i1">{icon("globe",18)}</div><h3>All Coding Hosting</h3></div>
+            <p class=small>খালি HTML না — ZIP বা HTML/CSS/JS/PHP/Python/ছবি সব coding ফাইল একসাথে hosting হবে।</p>
+            <label>সাইটের নাম</label><input class=hname placeholder="যেমন: My Website">
+            <div class=upload onclick="this.parentNode.querySelector('.hfiles').click()"><b>{icon("archive",18)} ZIP / সব Coding ফাইল আপলোড</b><span class=hfname>ট্যাপ করে ZIP বা ফাইল সিলেক্ট করো (মোট সর্বোচ্চ 11 MB)</span></div>
+            <input type=file class=hfiles multiple style="display:none"
+              onchange="this.parentNode.querySelector('.hfname').textContent=[].slice.call(this.files).map(function(f){{return f.name;}}).join(', ')">
+            <button class=bigbtn onclick="hostingCreate(this)">{icon("bolt",18)} Hosting করে লিংক তৈরি করুন</button>
+            <div class="small hmsg" style="margin-top:8px"></div>
+            <p class=small>HTML/CSS/JS সাইট লিংকে চলবে। PHP/Python server code ফাইল হিসেবে থাকবে, run হবে না (static hosting)।</p></div>"""
+            body = host_box + f"""<div class=card><h2>{'Edit' if s else 'এক পেজের HTML লিংক'}</h2>
             {'' if s else f"<p class=small>Plan: <b>{'Admin' if is_admin(u) else esc(plan_info(c,u)['name'])}</b> · ব্যালেন্স: <b>{money(u['balance'])}</b></p>"}
             <form method=post action={'/edit/'+s['id'] if s else '/create'}>
             <label>Page name</label><input name=name value="{esc(s['name']) if s else ''}" required>
@@ -1212,8 +1329,20 @@ class H(BaseHTTPRequestHandler):
             <div class=plancard><div class=pname>{icon("gift",18)}Refer আয় — {money(u['refer_earned'])}</div>
             <p class=small>Refer link শেয়ার করে bonus + commission আয় করো।</p>
             <a class="btn bigbtn btnp" href=/refer>{icon("share",18)} Refer Link দেখো</a></div>
+            <a class="btn bigbtn {'btn3' if (is_admin(u) or pi['cpanel']) else 'btng'}" href=/cpanel style="margin:11px 0">{icon("server" if (is_admin(u) or pi['cpanel']) else "lock",19)} {'cPanel খোলো — File Manager' if (is_admin(u) or pi['cpanel']) else 'cPanel (Lock) — Plan দেখো'}</a>
 """
             return self.send_html(page(c, "Profile", body, u, "profile", msg=msg, err=err))
+        mh = re.match(r"^/hosting/([A-Za-z0-9]+)/export\.zip$", p)
+        if mh:
+            pr = c.execute("""SELECT * FROM cpanel_projects WHERE id=? AND user_id=?
+                              AND COALESCE(kind,'cpanel')='hosting'""", (mh.group(1), u["id"])).fetchone()
+            if not pr: return self.send_html("404", 404)
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+                for r in c.execute("SELECT * FROM cpanel_files WHERE project_id=? AND is_dir=0", (pr["id"],)):
+                    z.writestr(r["path"], bytes(r["content"] or b""))
+            return self.send_bytes(buf.getvalue(), "application/zip", cache=0,
+                                   download_name=f"{pr['name']}.zip")
         if p == "/cpanel":
             return self.cpanel_home(c, u, msg, err)
         mcp = re.match(r"^/cpanel/([A-Za-z0-9]+)(?:/(edit|download|export\.zip))?$", p)
@@ -1222,7 +1351,7 @@ class H(BaseHTTPRequestHandler):
             if act == "edit": return self.cpanel_edit(c, u, pid, q, msg, err)
             if act in ("download", "export.zip"):
                 if not cpanel_access(c, u): return self.cpanel_lock(c, u)
-                pr = c.execute("SELECT * FROM cpanel_projects WHERE id=? AND user_id=?", (pid, u["id"])).fetchone()
+                pr = c.execute("SELECT * FROM cpanel_projects WHERE id=? AND user_id=? AND COALESCE(kind,'cpanel')='cpanel'", (pid, u["id"])).fetchone()
                 if not pr: return self.send_html("404", 404)
                 if act == "export.zip":
                     buf = io.BytesIO()
@@ -1276,7 +1405,7 @@ class H(BaseHTTPRequestHandler):
         pi = plan_info(c, u)
         pct = min(100, int(used * 100 / limit)) if limit else 0
         rows = ""
-        for pr in c.execute("SELECT * FROM cpanel_projects WHERE user_id=? ORDER BY created DESC", (u["id"],)).fetchall():
+        for pr in c.execute("SELECT * FROM cpanel_projects WHERE user_id=? AND COALESCE(kind,'cpanel')='cpanel' ORDER BY created DESC", (u["id"],)).fetchall():
             nf = c.execute("SELECT COUNT(*) n,COALESCE(SUM(size),0) t FROM cpanel_files WHERE project_id=? AND is_dir=0",
                            (pr["id"],)).fetchone()
             link = (PUBLIC_URL or "") + f"/h/{pr['id']}/"
@@ -1298,13 +1427,13 @@ class H(BaseHTTPRequestHandler):
         <form method=post action=/cpanel/create><label>সাইটের নাম</label>
         <input name=name required placeholder="যেমন: My Big Website">
         <button class=bigbtn>{icon("server",18)} সাইট তৈরি করো</button></form>
-        <p class=small>সাইট তৈরি হলে File Manager-এ index.html, style.css, script.js, ছবি — সব ফাইল/folder/ZIP আপলোড করে বড় সাইট চালাতে পারবে। লিংক হবে /h/ছোট-id/ ধরনের।</p></div>
+        <p class=small>সাইট তৈরি হলে File Manager-এ সব coding ফাইল/folder/ZIP আপলোড করে বড় সাইট চালাতে পারবে। লিংক হবে /h/ছোট-id/ ধরনের।</p></div>
         <h2 id=sites>আমার cPanel সাইট</h2>{rows or '<div class=card>এখনো cPanel সাইট নেই। উপরে নাম দিয়ে তৈরি করো।</div>'}"""
         return self.send_html(cpanel_page(c, u, "cPanel Dashboard", body, tab="home", msg=msg, err=err))
 
     def cpanel_manager(self, c, u, pid, q, msg="", err=""):
         if not cpanel_access(c, u): return self.cpanel_lock(c, u, msg, err)
-        pr = c.execute("SELECT * FROM cpanel_projects WHERE id=? AND user_id=?", (pid, u["id"])).fetchone()
+        pr = c.execute("SELECT * FROM cpanel_projects WHERE id=? AND user_id=? AND COALESCE(kind,'cpanel')='cpanel'", (pid, u["id"])).fetchone()
         if not pr: return self.redirect("/cpanel?err=" + quote("সাইট পাওয়া যায়নি"))
         cur = clean_rel_path(q.get("dir", ""), allow_empty=True) or ""
         allf = c.execute("SELECT * FROM cpanel_files WHERE project_id=? ORDER BY path", (pid,)).fetchall()
@@ -1373,7 +1502,7 @@ class H(BaseHTTPRequestHandler):
         <label class="btn btn3" style="cursor:pointer">{icon("file",16)}ফাইল আপলোড<input type=file id=upFiles multiple style="display:none"></label>
         <label class="btn btn2" style="cursor:pointer">{icon("folder",16)}Folder আপলোড<input type=file id=upDir webkitdirectory style="display:none"></label>
         <label class="btn btng" style="cursor:pointer">{icon("archive",16)}ZIP আপলোড<input type=file id=upZip accept=".zip" style="display:none"></label></div>
-        <div id=upMsg class=small style="margin-top:8px">index.html, style.css, script.js, ছবি সব একসাথে আপলোড হবে। ZIP দিলে ভিতরের সব ফাইল বের হয়ে বসবে। এক ফাইল সর্বোচ্চ 10 MB।</div></div>
+        <div id=upMsg class=small style="margin-top:8px">HTML/CSS/JS/PHP/Python/ছবি — সব coding ফাইল একসাথে আপলোড হবে। ZIP দিলে ভিতরের সব ফাইল বের হয়ে বসবে। এক ফাইল সর্বোচ্চ 10 MB।</div></div>
         <div class=grid2>
         <div class=card><h3>{icon("file",17)} নতুন ফাইল</h3>
         <form method=post action=/cpanel/{pid}/new-file><input type=hidden name=dir value="{esc(cur)}">
@@ -1418,7 +1547,7 @@ class H(BaseHTTPRequestHandler):
 
     def cpanel_edit(self, c, u, pid, q, msg="", err=""):
         if not cpanel_access(c, u): return self.cpanel_lock(c, u, msg, err)
-        pr = c.execute("SELECT * FROM cpanel_projects WHERE id=? AND user_id=?", (pid, u["id"])).fetchone()
+        pr = c.execute("SELECT * FROM cpanel_projects WHERE id=? AND user_id=? AND COALESCE(kind,'cpanel')='cpanel'", (pid, u["id"])).fetchone()
         path = clean_rel_path(q.get("path", ""))
         if not pr or not path: return self.redirect("/cpanel?err=" + quote("ফাইল পাওয়া যায়নি"))
         r = c.execute("SELECT * FROM cpanel_files WHERE project_id=? AND path=? AND is_dir=0",
@@ -1476,6 +1605,7 @@ class H(BaseHTTPRequestHandler):
                                (pr["id"],)).fetchone()
                 rows += f"""<div class=card><b>{esc(pr['name'])}</b>
                 <span class="badge {'on' if pr['enabled'] else 'off'}">{'ON' if pr['enabled'] else 'OFF'}</span>
+                <span class=badge style="background:#e0e7ff;color:#3730a3">{'All Coding' if (pr['kind'] or 'cpanel')=='hosting' else 'cPanel'}</span>
                 <div class=small>/h/{pr['id']}/ · {esc(pr['uname'] or pr['email'])} · {nf['n']} ফাইল · {fmt_bytes(nf['t'])} · views {pr['views']}</div>
                 <div class=row><a class="btn btn2" href=/h/{pr['id']}/ target=_blank>খোলো</a>
                 <form class=inline method=post action=/admin/toggle-cpanel/{pr['id']}><button class=btng>ON/OFF</button></form>
@@ -1484,7 +1614,7 @@ class H(BaseHTTPRequestHandler):
                 (SELECT COALESCE(SUM(size),0) FROM cpanel_files WHERE is_dir=0) t,
                 (SELECT COUNT(*) FROM users WHERE plan_cpanel=1 AND (plan_until=0 OR plan_until>?)) cp""",
                 (int(time.time()),)).fetchone()
-            return f"""<h2>cPanel Sites</h2><div class=grid>
+            return f"""<h2>cPanel + All Coding Sites</h2><div class=grid>
             <div class=stat><div class="ic i3">{icon("server",18)}</div><b>{tot['n']}</b><span>cPanel সাইট</span></div>
             <div class=stat><div class="ic i4">{icon("archive",18)}</div><b>{fmt_bytes(tot['t'])}</b><span>মোট storage ব্যবহার</span></div>
             <div class=stat><div class="ic i1">{icon("crown",18)}</div><b>{tot['cp']}</b><span>cPanel plan member</span></div></div>
@@ -1714,7 +1844,7 @@ class H(BaseHTTPRequestHandler):
         if raw == b"__TOO_BIG__": return self.send_html("413 — file onek boro", 413)
         if p not in ("/quickpay/callback", "/api/tg-login", "/api/site-load"):
             if not self.rate_ok("post", 300): return self.send_html("429", 429)
-            if re.match(r"^/cpanel/[A-Za-z0-9]+/upload$", p):
+            if p == "/hosting/create" or re.match(r"^/cpanel/[A-Za-z0-9]+/upload$", p):
                 if not u or not hmac.compare_digest(self.headers.get("X-CSRF", ""), csrf_token()):
                     return self.send_json({"ok": False, "msg": "আবার panel খুলে চেষ্টা করো"}, 403)
             else:
@@ -1816,6 +1946,94 @@ class H(BaseHTTPRequestHandler):
         if not p.startswith("/admin/") and force_join_missing(c, u):
             return self.redirect("/?err=" + quote("আগে channel join করো"))
         maint = setting(c, "maintenance") == "1" and not is_admin(u)
+        # ----- All Coding Hosting (ZIP / sob file, cPanel chara) -----
+        if p == "/hosting/create" or re.match(r"^/hosting/[A-Za-z0-9]+/(toggle|delete)$", p):
+            if maint:
+                if p == "/hosting/create":
+                    c.close(); return self.send_json({"ok": False, "msg": "Maintenance চলছে, পরে চেষ্টা করো"}, 503)
+                return self.redirect("/sites?err=" + quote("Maintenance চলছে"))
+            if p != "/hosting/create":
+                pid_h, act_h = p.split("/")[2], p.rsplit("/", 1)[1]
+                if act_h == "toggle":
+                    c.execute("""UPDATE cpanel_projects SET enabled=1-enabled WHERE id=? AND user_id=?
+                                 AND COALESCE(kind,'cpanel')='hosting'""", (pid_h, u["id"]))
+                else:
+                    if c.execute("""SELECT id FROM cpanel_projects WHERE id=? AND user_id=?
+                                    AND COALESCE(kind,'cpanel')='hosting'""", (pid_h, u["id"])).fetchone():
+                        c.execute("DELETE FROM cpanel_files WHERE project_id=?", (pid_h,))
+                        c.execute("DELETE FROM cpanel_projects WHERE id=?", (pid_h,))
+                c.commit(); c.close(); return self.redirect("/sites?msg=" + quote("হয়ে গেছে"))
+            if not self.rate_ok("hosting", 30):
+                c.close(); return self.send_json({"ok": False, "msg": "একটু পরে আবার চেষ্টা করো"}, 429)
+            if not is_admin(u):
+                pi_h = plan_info(c, u)
+                if not pi_h["active"]:
+                    c.close(); return self.send_json({"ok": False, "msg": "Hosting করতে আগে Plan কিনো"}, 403)
+                if pi_h["sites"] and total_site_count(c, u["id"]) >= pi_h["sites"]:
+                    c.close(); return self.send_json({"ok": False,
+                        "msg": f"তোমার plan-এ {pi_h['sites']}টা সাইটের limit শেষ, বড় plan কিনো"}, 403)
+            try: payload = json.loads(raw.decode())
+            except Exception:
+                c.close(); return self.send_json({"ok": False, "msg": "ফাইল পড়া যায়নি"}, 400)
+            name_h = re.sub(r"[<>]", "", str(payload.get("name", "My Website")))[:80].strip() or "My Website"
+            items = {}
+            try:
+                if payload.get("zip"):
+                    data = base64.b64decode(payload.get("data", ""), validate=True)
+                    if len(data) > 12 * 1024 * 1024:
+                        c.close(); return self.send_json({"ok": False, "msg": "ZIP 12 MB-এর বেশি হবে না"}, 413)
+                    zf = zipfile.ZipFile(io.BytesIO(data))
+                    infos = [i for i in zf.infolist() if not i.is_dir()]
+                    if len(infos) > 500:
+                        c.close(); return self.send_json({"ok": False, "msg": "ZIP-এ 500 ফাইলের বেশি হবে না"}, 400)
+                    tops = {i.filename.replace("\\", "/").strip("/").split("/")[0] for i in infos}
+                    strip_root = len(tops) == 1 and all("/" in i.filename.replace("\\", "/").strip("/") for i in infos)
+                    for info in infos:
+                        rel = info.filename.replace("\\", "/").strip("/")
+                        if strip_root: rel = rel.split("/", 1)[1]
+                        rel = clean_rel_path(rel)
+                        if not rel or not cpanel_ext_ok(rel): continue
+                        if info.file_size > 10 * 1024 * 1024:
+                            c.close(); return self.send_json({"ok": False, "msg": f"{rel} 10 MB-এর বেশি"}, 413)
+                        items[rel] = zf.read(info)
+                else:
+                    flist = payload.get("files") or []
+                    if not flist or len(flist) > 500:
+                        c.close(); return self.send_json({"ok": False, "msg": "ফাইল সিলেক্ট করো (সর্বোচ্চ 500টা)"}, 400)
+                    for fo in flist:
+                        rel = clean_rel_path(str(fo.get("path", "")).replace("\\", "/"))
+                        if not rel or not cpanel_ext_ok(rel):
+                            c.close(); return self.send_json({"ok": False,
+                                "msg": f"এই ফাইল hosting হবে না: {fo.get('path','')}"}, 400)
+                        data = base64.b64decode(fo.get("data", ""), validate=True)
+                        if len(data) > 10 * 1024 * 1024:
+                            c.close(); return self.send_json({"ok": False, "msg": f"{rel} 10 MB-এর বেশি"}, 413)
+                        items[rel] = data
+            except Exception:
+                c.close(); return self.send_json({"ok": False, "msg": "ZIP/ফাইল ঠিক নেই, আবার চেষ্টা করো"}, 400)
+            if not items:
+                c.close(); return self.send_json({"ok": False, "msg": "ZIP-এ hosting ফাইল পাওয়া যায়নি"}, 400)
+            total_h = sum(len(v) for v in items.values())
+            if total_h > 12 * 1024 * 1024:
+                c.close(); return self.send_json({"ok": False, "msg": "মোট 12 MB-এর বেশি হবে না"}, 413)
+            if not is_admin(u):
+                mb_h = plan_info(c, u)["storage_mb"]
+                limit_h = int(mb_h) * 1024 * 1024 if mb_h else 25 * 1024 * 1024
+                if cpanel_used(c, u["id"]) + total_h > limit_h:
+                    c.close(); return self.send_json({"ok": False,
+                        "msg": f"Storage limit শেষ ({fmt_bytes(cpanel_used(c, u['id']))} / {fmt_bytes(limit_h)}) — বড় plan কিনো"}, 413)
+            while True:
+                pid_h = gen_site_id(c)
+                if not c.execute("SELECT id FROM cpanel_projects WHERE id=?", (pid_h,)).fetchone(): break
+            now_h = int(time.time())
+            c.execute("INSERT INTO cpanel_projects(id,user_id,name,created,kind) VALUES(?,?,?,?, 'hosting')",
+                      (pid_h, u["id"], name_h, now_h))
+            for fp, data in items.items():
+                c.execute("""INSERT INTO cpanel_files(project_id,user_id,path,content,size,is_dir,updated)
+                             VALUES(?,?,?,?,?,0,?)""", (pid_h, u["id"], fp, data, len(data), now_h))
+            c.commit(); c.close()
+            return self.send_json({"ok": True, "files": len(items),
+                                   "link": (PUBLIC_URL or "") + f"/h/{pid_h}/"})
         # ----- cPanel POST (file manager) -----
         if p == "/cpanel/create" or re.match(r"^/cpanel/[A-Za-z0-9]+/(upload|new-file|new-folder|save|rename|delete-file|toggle|delete)$", p):
             if maint: return self.redirect("/cpanel?err=" + quote("Maintenance চলছে, পরে চেষ্টা করো"))
@@ -1849,7 +2067,7 @@ class H(BaseHTTPRequestHandler):
                 c.commit(); c.close()
                 return self.redirect(f"/cpanel/{pid}?msg=" + quote("সাইট তৈরি হয়েছে — এখন ফাইল আপলোড/edit করো"))
             pid = p.split("/")[2]; act = p.rsplit("/", 1)[1]
-            pr = c.execute("SELECT * FROM cpanel_projects WHERE id=? AND user_id=?", (pid, u["id"])).fetchone()
+            pr = c.execute("SELECT * FROM cpanel_projects WHERE id=? AND user_id=? AND COALESCE(kind,'cpanel')='cpanel'", (pid, u["id"])).fetchone()
             if not pr:
                 if act == "upload": c.close(); return self.send_json({"ok": False, "msg": "সাইট পাওয়া যায়নি"}, 404)
                 c.close(); return self.redirect("/cpanel?err=" + quote("সাইট পাওয়া যায়নি"))
@@ -1898,11 +2116,11 @@ class H(BaseHTTPRequestHandler):
                             c.close(); return self.send_json({"ok": False, "msg": f"{rel} 10 MB-এর বেশি"}, 413)
                         items.append(((cur + "/" + rel) if cur else rel, zf.read(info)))
                     if not items:
-                        c.close(); return self.send_json({"ok": False, "msg": "ZIP-এ hosting ফাইল (html/css/js/ছবি) পাওয়া যায়নি"}, 400)
+                        c.close(); return self.send_json({"ok": False, "msg": "ZIP-এ hosting ফাইল পাওয়া যায়নি"}, 400)
                 else:
                     rel = clean_rel_path(payload.get("path", ""))
                     if not rel or not cpanel_ext_ok(rel):
-                        c.close(); return self.send_json({"ok": False, "msg": "এই ধরনের ফাইল hosting হবে না (html/css/js/ছবি/font/media দাও)"}, 400)
+                        c.close(); return self.send_json({"ok": False, "msg": "এই ধরনের ফাইল hosting হবে না"}, 400)
                     if len(data) > 10 * 1024 * 1024:
                         c.close(); return self.send_json({"ok": False, "msg": "এক ফাইল 10 MB-এর বেশি হবে না"}, 413)
                     items = [((cur + "/" + rel) if cur else rel, data)]
@@ -1934,7 +2152,7 @@ class H(BaseHTTPRequestHandler):
                               (pid, u["id"], path_, int(time.time())))
                     c.commit(); return back(msg="Folder তৈরি হয়েছে", dir_=cur)
                 if not cpanel_ext_ok(path_):
-                    return back(err="এই ধরনের ফাইল হবে না (html/css/js/txt দাও)", dir_=cur)
+                    return back(err="এই ধরনের ফাইল হবে না", dir_=cur)
                 data = (b"<!doctype html><html><head><meta charset=utf-8><title>Page</title></head>"
                         b"<body><h1>New Page</h1></body></html>") if path_.lower().endswith((".html", ".htm")) else b""
                 if limit and used + len(data) > limit: return back(err="Storage limit শেষ", dir_=cur)
@@ -2255,14 +2473,14 @@ def bot_loop():
                                                      "web_app": {"url": PUBLIC_URL + "/"}}})
         tg_api("setMyCommands", {"commands": [
             {"command": "start", "description": "🚀 শুরু করো"}, {"command": "app", "description": "🏠 Member Panel"},
-            {"command": "create", "description": "➕ নতুন লিংক"}, {"command": "sites", "description": "🌐 আমার সাইট"},
+            {"command": "create", "description": "🌐 All Coding Hosting"}, {"command": "sites", "description": "🌐 আমার সাইট"},
             {"command": "plan", "description": "👑 Plan কিনো"}, {"command": "cpanel", "description": "🖥️ cPanel বড় সাইট"},
             {"command": "refer", "description": "🎁 Refer করে আয়"},
             {"command": "deposit", "description": "💰 ডিপোজিট"}, {"command": "balance", "description": "💳 ব্যালেন্স"},
             {"command": "admin", "description": "🛡️ Admin Panel"}]})
     offset = 0
     pages = {"/start": ("/", "🏠 Member Panel খোলো"), "/app": ("/", "🏠 Member Panel খোলো"),
-             "/create": ("/create", "➕ নতুন লিংক বানাও"), "/sites": ("/sites", "🌐 আমার সাইট"),
+             "/create": ("/create", "🌐 All Coding Hosting"), "/sites": ("/sites", "🌐 আমার সাইট"),
              "/plan": ("/plan", "👑 Plan কিনো"), "/cpanel": ("/cpanel", "🖥️ cPanel খোলো"),
              "/refer": ("/refer", "🎁 Refer Link দেখো"),
              "/deposit": ("/deposit", "💰 ডিপোজিট করো"), "/balance": ("/profile", "💳 ব্যালেন্স দেখো"),
@@ -2340,7 +2558,7 @@ def bot_loop():
                 kb = [[btn(label, "success", "check", web_app={"url": PUBLIC_URL + path})]]
                 if cmd in ("/start", "/app"):
                     kb = [[btn("🏠 Member Panel", "primary", web_app={"url": PUBLIC_URL + "/"}),
-                           btn("➕ নতুন লিংক", "success", web_app={"url": PUBLIC_URL + "/create"})],
+                           btn("🌐 All Coding Hosting", "success", web_app={"url": PUBLIC_URL + "/create"})],
                           [btn("🌐 আমার সাইট", "success", web_app={"url": PUBLIC_URL + "/sites"}),
                            btn("👑 Plan কিনো", "danger", "diamond", web_app={"url": PUBLIC_URL + "/plan"})],
                           [btn("⚡ Auto Pay", "success", web_app={"url": PUBLIC_URL + "/deposit?type=auto"}),
