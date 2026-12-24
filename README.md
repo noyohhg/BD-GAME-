@@ -29,8 +29,12 @@ channel-er **Admin** korte hobe, channel jog kore Test button-e jachai koro.
 - Auto: QuickPay payment link, pay + VERIFY/callback-e ekbar-i credit.
   Brand Key save-er age check hoy, bhul key (SMS Secret) save hoy na.
 
-**Security:** member site sandbox (alada origin) e chole — panel cookie/admin-e
-haat dite pare na; CSRF protection, session token hash + 30 din expiry, rate limit,
+**Security:** panel shudhu Telegram Mini Bot initData (signature check) diye
+khule — Chrome/browser-e link khulle shudhu chhoto block page, panel-er
+coding/design jay na. Session 12 ghonta, notun Telegram login-e purono
+session batil (cookie copy kore Chrome-e nileo purono cookie cholbe na).
+Member site sandbox (alada origin) e chole — panel cookie/admin-e
+haat dite pare na; CSRF protection, session token hash + expiry, rate limit,
 security header (CSP/HSTS/nosniff), initData signature + purono login block,
 banned user block, server file/.env 403, right-click/F12 badha.
 Honest limit: browser-e page cholte HTML browser-e jetei hobe, tai view-source

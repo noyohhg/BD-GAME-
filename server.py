@@ -3,7 +3,10 @@
 Member HTML paste/upload kore link /s/<id> pay, coding server-e thake.
 White design, colourful button, side drawer, bottom Home+Menu, SVG icon, real pay logo.
 Refer system, force channel join, manual deposit-e Admin bot-e message + Approve/Reject.
-Full security: CSP/sandbox site, CSRF, session hash+expiry, rate limit, security header.
+Full security: panel shudhu Telegram Mini Bot initData diye khule — Chrome-e
+link khulle shudhu chhoto block/loader page, panel-er coding/design jay na.
+Session 12 ghonta, notun Telegram login-e purono session batil. CSP/sandbox
+site, CSRF, session hash+expiry, rate limit, security header.
 Plan system: admin plan banay (name/price/days/site limit), member plan kine hosting kore.
 Deposit manual + QuickPay auto, balance diye plan kena.
 Admin Panel full control. Python stdlib + SQLite.
@@ -29,6 +32,9 @@ PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 if not PUBLIC_URL and os.environ.get("RAILWAY_PUBLIC_DOMAIN"):
     PUBLIC_URL = "https://" + os.environ["RAILWAY_PUBLIC_DOMAIN"]
 QUICKPAY_URL = os.environ.get("QUICKPAY_URL", "https://web-production-03820eb5.up.railway.app").rstrip("/")
+# Panel session shudhu 12 ghonta: Telegram theke beriye Chrome-e cookie diye
+# beshidin panel khola jabe na, mini bot theke khulle auto refresh hobe.
+SESSION_TTL = 12 * 3600
 
 DEFAULTS = {
     "site_name": "HTML Hosting", "welcome": "HTML দাও, নিজের লিংক নাও। কোডিং সার্ভারেই থাকবে।",
@@ -416,11 +422,7 @@ def page(c, title, body, u=None, active="home", admin=False, msg="", err=""):
 {f'<div class=ok>{esc(msg)}</div>' if msg else ''}{f'<div class=err>{esc(err)}</div>' if err else ''}
 {body}</div>{drawer}<nav class=nav>{nav}</nav>
 <script>
-try{{var tg=window.Telegram&&Telegram.WebApp;if(tg){{tg.ready();tg.expand();
-if(tg.initData&&!document.cookie.includes('tg_tried=1')){{
-var sp=(tg.initDataUnsafe&&tg.initDataUnsafe.start_param)||'';
-fetch('/api/tg-login',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{initData:tg.initData,start_param:sp}})}})
-.then(r=>r.json()).then(d=>{{document.cookie='tg_tried=1;path=/;max-age=3600';if(d.ok)location.reload();}}).catch(()=>{{}});}}}}}}catch(e){{}}
+{TG_LOGIN_JS}
 document.addEventListener('contextmenu',function(e){{e.preventDefault();}});
 document.addEventListener('keydown',function(e){{if(e.key=='F12'||(e.ctrlKey&&['u','U','s','S'].includes(e.key)))e.preventDefault();}});
 (function(){{var m=document.querySelector('meta[name=csrf]');if(!m||!m.content)return;
@@ -519,7 +521,7 @@ def admin_page(c, tab, body, msg="", err=""):
 <div class=amain><div class=atop><button class=menuBtn onclick="toggleSide(1)">{icon("menu",20)}</button>
 <h1>{esc(ADMIN_TITLES[tab])}</h1><span class=abadge>ADMIN</span></div>
 <div class=acontent>{f'<div class=ok>{esc(msg)}</div>' if msg else ''}{f'<div class=err>{esc(err)}</div>' if err else ''}{body}</div></div>
-<script>try{{var tg=window.Telegram&&Telegram.WebApp;if(tg){{tg.ready();tg.expand();}}}}catch(e){{}}
+<script>{TG_LOGIN_JS}
 function toggleSide(o){{document.getElementById('aside').classList.toggle('open',!!o);
 document.getElementById('scrim').classList.toggle('open',!!o);}}
 document.addEventListener('contextmenu',function(e){{e.preventDefault();}});
@@ -527,6 +529,54 @@ document.addEventListener('keydown',function(e){{if(e.key=='F12'||(e.ctrlKey&&['
 (function(){{var m=document.querySelector('meta[name=csrf]');if(!m||!m.content)return;
 document.querySelectorAll('form[method=post],form[method=POST]').forEach(function(f){{
 var i=document.createElement('input');i.type='hidden';i.name='_csrf';i.value=m.content;f.appendChild(i);}});}})();</script></body></html>"""
+
+
+TG_LOGIN_JS = """try{var tg=window.Telegram&&Telegram.WebApp;if(tg){tg.ready();tg.expand();
+if(tg.initData){var _la=0;try{_la=+sessionStorage.getItem('tg_login_at')||0}catch(e){}
+if(Date.now()-_la>600000){try{sessionStorage.setItem('tg_login_at',Date.now())}catch(e){}
+var sp=(tg.initDataUnsafe&&tg.initDataUnsafe.start_param)||'';
+fetch('/api/tg-login',{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify({initData:tg.initData,start_param:sp})}).catch(function(){});}}}}catch(e){}"""
+
+def gate_html(c, msg=""):
+    """Telegram chara (Chrome) khulle shudhu ei chhoto block/loader page jabe.
+    Panel-er design/coding ekhane nai. Mini bot-er vitore hole initData diye
+    auto login hoye asol panel reload hobe."""
+    bot_un = ""
+    try: bot_un = setting(c, "bot_username") if c else ""
+    except Exception: bot_un = ""
+    bot_btn = (f'<a class=b href="https://t.me/{esc(bot_un)}">Telegram বট খোলো</a>'
+               if bot_un else "")
+    return f"""<!doctype html><html lang=bn><head><meta charset=utf-8>
+<meta name=viewport content='width=device-width,initial-scale=1'><title>DeployX</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>body{{margin:0;font-family:sans-serif;background:#f4f7ff;color:#12244d;display:flex;
+min-height:100vh;align-items:center;justify-content:center;padding:20px;box-sizing:border-box}}
+.c{{background:#fff;border:1px solid #e3ebff;border-radius:20px;padding:30px 24px;max-width:340px;
+text-align:center;box-shadow:0 8px 30px rgba(20,50,120,.1)}}
+.s{{width:40px;height:40px;border:4px solid #dbe7ff;border-top-color:#155eef;border-radius:50%;
+margin:0 auto 14px;animation:r .8s linear infinite}}@keyframes r{{to{{transform:rotate(360deg)}}}}
+h2{{margin:6px 0;font-size:19px}}p{{color:#68779c;font-size:14px;line-height:1.6}}
+.b{{display:inline-block;margin-top:10px;background:linear-gradient(90deg,#155eef,#7c3aed);color:#fff;
+text-decoration:none;font-weight:700;padding:12px 22px;border-radius:13px}}</style></head><body>
+<div class=c><div class=s id=sp></div><h2 id=t>একটু অপেক্ষা করো</h2>
+<p id=m>{esc(msg) if msg else 'Telegram থেকে খুলছি…'}</p>{bot_btn}</div><script>
+document.addEventListener('contextmenu',function(e){{e.preventDefault()}});
+document.addEventListener('keydown',function(e){{if(e.key=='F12'||(e.ctrlKey&&['u','U','s','S'].includes(e.key)))e.preventDefault()}});
+function block(){{document.getElementById('sp').style.display='none';
+document.getElementById('t').textContent='শুধু Telegram Mini Bot থেকে খুলবে';
+document.getElementById('m').innerHTML='এই Panel Chrome / browser-এ খুলবে না।<br>Telegram বটে /start দিয়ে Member Panel খোলো।';}}
+try{{var tg=window.Telegram&&Telegram.WebApp;
+if(tg&&tg.initData){{tg.ready();tg.expand();
+var sp=(tg.initDataUnsafe&&tg.initDataUnsafe.start_param)||'';
+fetch('/api/tg-login',{{method:'POST',headers:{{'Content-Type':'application/json'}},
+body:JSON.stringify({{initData:tg.initData,start_param:sp}})}})
+.then(function(r){{return r.json()}}).then(function(d){{
+if(d.ok){{try{{sessionStorage.setItem('tg_login_at',Date.now())}}catch(e){{}} location.reload();}}
+else block();}}).catch(block);
+}}else block();
+}}catch(e){{block();}}
+</script></body></html>"""
 
 _rate = {}
 # --- Site loader token: /s/<id> shudhu loader, coding server theke encoded chunk-e ashe ---
@@ -627,9 +677,10 @@ class H(BaseHTTPRequestHandler):
         th = hashlib.sha256(tok.encode()).hexdigest()
         c = db()
         r = c.execute("""SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id
-                         WHERE s.token=? AND s.created>?""", (th, int(time.time()) - 30 * 86400)).fetchone()
+                         WHERE s.token=? AND s.created>?""", (th, int(time.time()) - SESSION_TTL)).fetchone()
         if not r:  # purono (hash chara) session thakle ekbar migrate
-            r = c.execute("SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=?", (tok,)).fetchone()
+            r = c.execute("""SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id
+                             WHERE s.token=? AND s.created>?""", (tok, int(time.time()) - SESSION_TTL)).fetchone()
             if r:
                 c.execute("UPDATE sessions SET token=? WHERE token=?", (th, tok)); c.commit()
         c.close(); return r
@@ -645,11 +696,8 @@ class H(BaseHTTPRequestHandler):
         if cookie: self.send_header("Set-Cookie", cookie)
         self.end_headers()
     def need_login(self, c):
-        return self.send_html(page(c, "Mini Bot", """<div class=card style="text-align:center;padding:30px 20px">
-        <div class=avatar style="margin:auto;width:64px;height:64px">{icon("bot",32)}</div>
-        <h2>Mini Bot থেকে খোলো</h2>
-        <p class=small>এখানে কোনো Registration / Login নেই।<br>Telegram বটে /start দিলেই auto login হয়ে Member Panel খুলবে।</p>
-        </div>"""))
+        # Chrome-e panel-er coding jabe na: shudhu block/loader page.
+        return self.send_html(gate_html(c))
 
     def join_gate(self, c, u, missing):
         rows = ""
@@ -676,13 +724,13 @@ class H(BaseHTTPRequestHandler):
         c = db(); u = self.user()
         msg, err = q.get("msg", ""), q.get("err", "")
         if u and u["banned"] and not is_admin(u) and not p.startswith("/s/"):
-            return self.send_html(page(c, "Banned", """<div class=card style="text-align:center;padding:30px 20px">
-            <h2>আইডি ব্যান করা হয়েছে</h2><p class=small>সাপোর্টে যোগাযোগ করো।</p></div>""", u), 403)
+            return self.send_html(gate_html(c, "আইডি ব্যান করা হয়েছে। সাপোর্টে যোগাযোগ করো।"), 403)
         if u and p in ("/", "/sites", "/create", "/deposit", "/profile", "/plan", "/refer") or \
            (u and (p.startswith("/edit/") or p.startswith("/deposit/verify/"))):
             missing = force_join_missing(c, u, fresh=q.get("recheck") == "1")
             if missing: return self.join_gate(c, u, missing)
         if p in ("/img/bkash.png", "/img/nagad.jpg", "/img/rocket.jpg"):
+            if not u: return self.send_html("403", 403)
             fn = {"bkash": "bkash-logo.b64", "nagad": "nagad-logo.b64", "rocket": "rocket-logo.b64"}[p.split("/")[2].split(".")[0]]
             fp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", fn)
             try:
@@ -697,7 +745,7 @@ class H(BaseHTTPRequestHandler):
             sid = p[3:].strip("/")
             r = c.execute("""SELECT s.* FROM sites s JOIN users u ON u.id=s.user_id
                              WHERE s.id=? AND s.enabled=1 AND u.banned=0""", (sid,)).fetchone()
-            if not r: return self.send_html(page(c, "Not found", "<div class=card><h2>লিংক পাওয়া যায়নি / বন্ধ আছে</h2></div>"), 404)
+            if not r: return self.send_html(gate_html(c, "লিংক পাওয়া যায়নি / বন্ধ আছে।"), 404)
             if not self.rate_ok("site", 300): return self.send_html("429", 429)
             c.execute("UPDATE sites SET views=views+1 WHERE id=?", (sid,)); c.commit()
             # Mini-bot-er moto shudhu loader: view-source-e member-er coding nai.
@@ -730,24 +778,9 @@ document.open();document.write(_h);document.close();
 })();</script></body></html>""".replace("__TOK__", tok)
             c.close(); return self.send_html(html)
         if p == "/logout": return self.redirect("/", "token=; Path=/; Max-Age=0; SameSite=Lax")
-        if p in ("/", "/sites", "/create", "/deposit", "/profile", "/plan", "/refer") and not u:
-            if p == "/":
-                plans = c.execute("SELECT * FROM plans WHERE enabled=1 ORDER BY price").fetchall()
-                pcards = ""
-                for pl in plans:
-                    pcards += f"""<div class=plancard><div class=pname>{icon("crown",18)}{esc(pl['name'])}</div>
-                    <div class=pprice>{money(pl['price'])}<span> / {pl['days']} দিন</span></div>
-                    <div class=pfeat>{icon("check",16)}{'Unlimited' if not pl['site_limit'] else pl['site_limit']}টা সাইট hosting</div>
-                    <div class=pfeat>{icon("check",16)}নিজের লিংক, কোডিং সার্ভারে</div></div>"""
-                body = f"""<div class=hero><div class=lab>HTML Hosting</div><div class=amt style="font-size:27px">Plan কিনে HTML hosting করো</div>
-                <div class=row><span class=wbtn>{icon("bot",18)}Mini Bot থেকে খোলো</span></div></div>
-                <div class=grid><div class=stat><div class="ic i1">{icon("crown",19)}</div><b>Plan</b><span>কিনে hosting</span></div>
-                <div class=stat><div class="ic i4">{icon("card",19)}</div><b>Manual</b><span>ডিপোজিট</span></div>
-                <div class=stat><div class="ic i3">{icon("bolt",19)}</div><b>Auto</b><span>QuickPay ডিপোজিট</span></div></div>
-                <h2>Plan গুলো</h2>{pcards or '<div class=card>Plan এখনো সেট হয়নি</div>'}
-                <div class=card><h2>কীভাবে কাজ করে?</h2><p>১) Telegram বটে /start দাও — Registration লাগবে না, auto login<br>২) ডিপোজিট করে Plan কিনো<br>
-                ৩) HTML paste/upload করে নিজের লিংক বানাও<br>৪) লিংক শেয়ার করো — কোডিং সার্ভারেই থাকবে</p></div>"""
-                return self.send_html(page(c, "Home", body, msg=msg, err=err))
+        if not u and (p in ("/", "/sites", "/create", "/deposit", "/profile", "/plan", "/refer", "/admin")
+                      or p.startswith("/edit/") or p.startswith("/deposit/verify/")):
+            # Telegram chara Chrome-e panel khulbe na, coding-o jabe na.
             return self.need_login(c)
         if p == "/":
             sites = c.execute("SELECT COUNT(*) n,COALESCE(SUM(views),0) v FROM sites WHERE user_id=?", (u["id"],)).fetchone()
@@ -949,9 +982,9 @@ document.open();document.write(_h);document.close();
             return self.send_html(page(c, "Profile", body, u, "profile", msg=msg, err=err))
         if p == "/admin":
             if not is_admin(u):
-                return self.send_html(page(c, "Admin", "<div class=card><h2>শুধু Admin ঢুকতে পারবে</h2><p class=small>Mini bot থেকে /admin দিলে Admin Telegram ID মিললেই Panel খুলবে।</p></div>", u, "admin"), 403)
+                return self.send_html(gate_html(c, "শুধু Admin ঢুকতে পারবে।"), 403)
             tab = q.get("tab", "dash"); return self.send_html(admin_page(c, tab, self.admin_body(c, tab), msg=msg, err=err))
-        return self.send_html(page(c, "404", "<div class=card><h2>404 — পেজ নেই</h2></div>", u), 404)
+        return self.send_html("404", 404)
 
     def admin_body(self, c, tab):
         if tab == "users":
@@ -1203,7 +1236,7 @@ document.open();document.write(_h);document.close();
             if not self.rate_ok("post", 120): return self.send_html("429", 429)
             f0 = self.form(raw)
             if not u or not hmac.compare_digest(str(f0.get("_csrf", "")), csrf_token()):
-                return self.send_html(page(c, "Security", "<div class=card><h2>আবার চেষ্টা করো</h2><p class=small>Page reload করে আবার করো।</p></div>", u), 403)
+                return self.send_html("403", 403)
         if p == "/api/site-load":
             # Loader-er encoded chunk: ekbar-baboharer token chara coding jabe na.
             if not self.rate_ok("siteload", 300): return self.send_json({"ok": False}, 429, cors=True)
@@ -1267,15 +1300,18 @@ document.open();document.write(_h);document.close();
                 photo_url=str(tg.get("photo_url", "") or ""), username=str(tg.get("username", "") or ""))
             if r["banned"]: return self.send_json({"ok": False, "msg": "banned"}, 403)
             tok = secrets.token_hex(32)
+            # Notun Telegram login-e ager sob session batil: cookie copy kore
+            # Chrome-e niye geleo purono cookie ar cholbe na.
+            c.execute("DELETE FROM sessions WHERE user_id=?", (r["id"],))
             c.execute("INSERT INTO sessions VALUES(?,?,?)",
                       (hashlib.sha256(tok.encode()).hexdigest(), r["id"], int(time.time())))
-            c.execute("DELETE FROM sessions WHERE created<?", (int(time.time()) - 30 * 86400,))
+            c.execute("DELETE FROM sessions WHERE created<?", (int(time.time()) - SESSION_TTL,))
             c.commit(); c.close()
             b = json.dumps({"ok": True}).encode()
             secure = "; Secure" if (PUBLIC_URL.startswith("https://") or
                                      self.headers.get("X-Forwarded-Proto") == "https") else ""
             self.send_response(200); self.send_header("Content-Type", "application/json")
-            self.send_header("Set-Cookie", f"token={tok}; Path=/; HttpOnly; SameSite=Lax{secure}")
+            self.send_header("Set-Cookie", f"token={tok}; Path=/; Max-Age={SESSION_TTL}; HttpOnly; SameSite=Lax{secure}")
             self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b); return
         f = self.form(raw)
         if p in ("/login", "/register"):
