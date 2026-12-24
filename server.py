@@ -9,7 +9,8 @@ Session 12 ghonta, notun Telegram login-e purono session batil. CSP/sandbox
 site, CSRF, session hash+expiry, rate limit, security header.
 Plan system: admin plan banay (name/price/days/site limit + cPanel ON/OFF + storage MB),
 member plan kine hosting kore. cPanel plan-e thaklei khulbe, na hole lock page.
-cPanel-e file manager (upload/edit/delete/folder/ZIP), multi-file boro site /h/<id>/ link-e chole.
+cPanel sompurno alada page/design (side menu, member bottom nav nai; Admin Panel-o alada),
+file manager (upload/edit/delete/folder/ZIP), multi-file boro site /h/<id>/ link-e chole.
 Deposit manual + QuickPay auto, balance diye plan kena.
 Admin Panel full control. Python stdlib + SQLite.
 Site link (/s/<id>) mini-bot-er moto shudhu chhoto loader dey: view-source-e
@@ -589,6 +590,83 @@ document.addEventListener('keydown',function(e){{if(e.key=='F12'||(e.ctrlKey&&['
 (function(){{var m=document.querySelector('meta[name=csrf]');if(!m||!m.content)return;
 document.querySelectorAll('form[method=post],form[method=POST]').forEach(function(f){{
 var i=document.createElement('input');i.type='hidden';i.name='_csrf';i.value=m.content;f.appendChild(i);}});}})();</script></body></html>"""
+
+
+CPANEL_CSS = ADMIN_CSS + """
+.hero{background:linear-gradient(120deg,#047857,#155eef 65%,#7c3aed);border-radius:22px;padding:20px;margin:11px 0;position:relative;overflow:hidden;box-shadow:0 10px 26px rgba(4,120,87,.3);color:#fff}
+.hero .lab{font-size:14px;color:#bbf7d0;font-weight:600}.hero .amt{font-size:27px;font-weight:700;line-height:1.2;margin:2px 0 12px;color:#fff}
+.wbtn{background:linear-gradient(90deg,#ffd23e,#f5a623);color:#5c3d00!important;padding:9px 17px;border-radius:12px;font-weight:700;text-decoration:none;font-size:14px;display:inline-flex;gap:7px;align-items:center}
+.progress{height:9px;background:rgba(255,255,255,.3);border-radius:99px;overflow:hidden;margin:10px 0 2px}
+.progress i{display:block;height:100%;background:linear-gradient(90deg,#ffd23e,#f5a623);border-radius:99px}
+.plancard{background:#fff;border:1.5px solid #d7e2f7;border-radius:20px;padding:17px;margin:11px 0;box-shadow:0 4px 18px rgba(20,50,120,.07)}
+.plancard .pname{font-size:15px;font-weight:700;color:#047857;display:flex;gap:8px;align-items:center}
+.plancard .pprice{font-size:32px;font-weight:700;line-height:1.2}.plancard .pprice span{font-size:14px;color:#68779c;font-weight:600}
+.pfeat{display:flex;gap:8px;align-items:center;font-size:14px;margin:6px 0;color:#33456e}.pfeat svg{color:#00a86b;flex:none}
+.grid2{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin:11px 0}
+.sec{display:flex;align-items:center;gap:10px;margin:4px 0 8px}.sec .ic{width:36px;height:36px;border-radius:11px;display:grid;place-items:center;color:#fff}
+.cavatar{width:42px;height:42px;border-radius:13px;overflow:hidden;background:linear-gradient(135deg,#00c853,#047857);color:#fff;display:grid;place-items:center;font-weight:700;font-size:18px;flex:none}
+.cavatar img{width:100%;height:100%;object-fit:cover;display:block}
+@media(max-width:430px){.grid2{grid-template-columns:1fr}}
+"""
+
+def cpanel_page(c, u, title, body, tab="home", msg="", err="", pid=""):
+    """cPanel সম্পূর্ণ আলাদা page: সাদা design, side menu, member bottom nav / Admin menu নেই।
+    File Manager-ও এই আলাদা page-এর ভিতরেই চলবে।"""
+    name = esc(setting(c, "site_name"))
+    try: photo = u["photo_url"] if u else ""
+    except Exception: photo = ""
+    if photo and str(photo).startswith("https://"):
+        av = f'<div class=cavatar><img src="{esc(photo)}" alt="" referrerpolicy=no-referrer></div>'
+    else:
+        av = f'<div class=cavatar>{esc(((u["name"] if u else "") or "C")[:1].upper())}</div>'
+    def link(href, ic, cls, text, key):
+        return f'<a class="{"act" if tab==key else ""}" href="{href}"><i class={cls}>{icon(ic,17)}</i>{text}</a>'
+    menu = '<div class=agroup>CPANEL</div>'
+    menu += link("/cpanel", "server", "i3", "Dashboard", "home")
+    menu += link("/cpanel#sites", "globe", "i2", "আমার সাইট", "sites")
+    menu += link("/cpanel#create", "plus", "i3", "নতুন সাইট তৈরি", "create")
+    # Prottek site-er File Manager side menu-te alada button
+    try:
+        projects = c.execute("SELECT id,name,enabled FROM cpanel_projects WHERE user_id=? ORDER BY created DESC LIMIT 20",
+                             (u["id"],)).fetchall() if u else []
+    except Exception:
+        projects = []
+    if projects:
+        menu += '<div class=agroup>FILE MANAGER</div>'
+        for pr in projects:
+            act = "act" if pid and pid == pr["id"] else ""
+            menu += (f'<a class="{act}" href="/cpanel/{pr["id"]}"><i class=i1>{icon("folder",17)}</i>'
+                     f'<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{esc(pr["name"])}</span></a>')
+    menu += '<div class=agroup>PLAN</div>'
+    menu += link("/plan", "crown", "i1", "Plan", "plan")
+    menu += link("/deposit", "wallet", "i4", "ডিপোজিট", "deposit")
+    menu += '<div class=agroup>অন্য Panel</div>'
+    menu += link("/", "home", "i6", "Member Panel", "member")
+    if is_admin(u):
+        menu += link("/admin", "shield", "i5", "Admin Panel", "admin")
+    uname = ""
+    try: uname = ("@" + u["username"]) if u and u["username"] else ""
+    except Exception: uname = ""
+    return f"""<!doctype html><html lang=bn><head><meta charset=utf-8>
+<meta name=viewport content='width=device-width,initial-scale=1'><meta name=csrf content="{csrf_token()}"><title>cPanel — {esc(title)} | {name}</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script><style>{CPANEL_CSS}</style></head><body>
+<div class=scrim id=scrim onclick="toggleSide(0)"></div>
+<aside class=aside id=aside><div class=abrand>{av}
+<div style="min-width:0"><b>{esc(u["name"] or "Member") if u else name}</b><span style="color:#047857">CPANEL</span>
+<div class=small>{esc(uname + " · " if uname else "")}ID: {esc(u["telegram_id"] or u["id"]) if u else ""}</div></div></div>{menu}</aside>
+<div class=amain><div class=atop><button class=menuBtn onclick="toggleSide(1)">{icon("menu",20)}</button>
+<h1>{esc(title)}</h1><span class=abadge style="background:linear-gradient(90deg,#00c853,#047857)">cPanel</span></div>
+<div class=acontent>{f'<div class=ok>{esc(msg)}</div>' if msg else ''}{f'<div class=err>{esc(err)}</div>' if err else ''}{body}</div></div>
+<script>{TG_LOGIN_JS}
+function toggleSide(o){{document.getElementById('aside').classList.toggle('open',!!o);
+document.getElementById('scrim').classList.toggle('open',!!o);}}
+document.addEventListener('contextmenu',function(e){{e.preventDefault();}});
+document.addEventListener('keydown',function(e){{if(e.key=='F12'||(e.ctrlKey&&['u','U','s','S'].includes(e.key)))e.preventDefault();}});
+(function(){{var m=document.querySelector('meta[name=csrf]');if(!m||!m.content)return;
+document.querySelectorAll('form[method=post],form[method=POST]').forEach(function(f){{
+var i=document.createElement('input');i.type='hidden';i.name='_csrf';i.value=m.content;f.appendChild(i);}});}})();
+function copyTxt(t){{navigator.clipboard&&navigator.clipboard.writeText(t);alert('Copy hoyeche: '+t);}}
+</script></body></html>"""
 
 
 TG_LOGIN_JS = """try{var tg=window.Telegram&&Telegram.WebApp;if(tg){tg.ready();tg.expand();
@@ -1184,13 +1262,13 @@ class H(BaseHTTPRequestHandler):
             <div class=pfeat>{icon("check",16)}Storage: {'Unlimited' if not pl['storage_mb'] else str(pl['storage_mb']) + ' MB'} · সাইট: {'Unlimited' if not pl['site_limit'] else pl['site_limit']}টা</div>
             <a class="btn bigbtn" href=/plan>{icon("crown",18)} এই Plan কিনো</a></div>"""
         body = f"""<div class=card style="text-align:center;padding:30px 18px">
-        <div class=logo style="margin:auto;width:72px;height:72px;background:linear-gradient(135deg,#fb923c,#ea580c)">{icon("lock",34)}</div>
+        <div style="margin:auto;width:72px;height:72px;border-radius:20px;display:grid;place-items:center;color:#fff;background:linear-gradient(135deg,#fb923c,#ea580c)">{icon("lock",34)}</div>
         <h2>cPanel Lock আছে</h2><p class=small style="color:#5b6b8c">{why}</p>
         <p class=small>ব্যালেন্স: <b>{money(u['balance'])}</b> · ব্যালেন্স কম হলে আগে ডিপোজিট করো।</p>
         <div class=row style="justify-content:center"><a class="btn btng" href=/deposit>{icon("wallet",17)}ডিপোজিট</a>
         <a class=btn href=/plan>{icon("crown",17)}সব Plan দেখো</a></div></div>
         <h2>cPanel-ওয়ালা Plan</h2>{cards or '<div class=card>এখনো cPanel-ওয়ালা plan সেট হয়নি, Admin-কে বলো।</div>'}"""
-        return self.send_html(page(c, "cPanel Lock", body, u, "cpanel", msg=msg, err=err))
+        return self.send_html(cpanel_page(c, u, "cPanel Lock", body, tab="home", msg=msg, err=err))
 
     def cpanel_home(self, c, u, msg="", err=""):
         if not cpanel_access(c, u): return self.cpanel_lock(c, u, msg, err)
@@ -1216,13 +1294,13 @@ class H(BaseHTTPRequestHandler):
         <div class=amt style="font-size:27px">{'Admin — সব খোলা' if is_admin(u) else esc(pi['name']) + ' plan'}</div>
         <div class=row><span class=wbtn>{icon("archive",16)}Storage {fmt_bytes(used)}{' / ' + fmt_bytes(limit) if limit else ' / Unlimited'}</span></div>
         {f'<div class=progress style="margin-top:12px"><i style="width:{pct}%"></i></div>' if limit else ''}</div>
-        <div class=card><div class=sec><div class="ic i3">{icon("plus",18)}</div><h3>নতুন বড় সাইট তৈরি</h3></div>
+        <div class=card id=create><div class=sec><div class="ic i3">{icon("plus",18)}</div><h3>নতুন বড় সাইট তৈরি</h3></div>
         <form method=post action=/cpanel/create><label>সাইটের নাম</label>
         <input name=name required placeholder="যেমন: My Big Website">
         <button class=bigbtn>{icon("server",18)} সাইট তৈরি করো</button></form>
         <p class=small>সাইট তৈরি হলে File Manager-এ index.html, style.css, script.js, ছবি — সব ফাইল/folder/ZIP আপলোড করে বড় সাইট চালাতে পারবে। লিংক হবে /h/ছোট-id/ ধরনের।</p></div>
-        <h2>আমার cPanel সাইট</h2>{rows or '<div class=card>এখনো cPanel সাইট নেই। উপরে নাম দিয়ে তৈরি করো।</div>'}"""
-        return self.send_html(page(c, "cPanel", body, u, "cpanel", msg=msg, err=err))
+        <h2 id=sites>আমার cPanel সাইট</h2>{rows or '<div class=card>এখনো cPanel সাইট নেই। উপরে নাম দিয়ে তৈরি করো।</div>'}"""
+        return self.send_html(cpanel_page(c, u, "cPanel Dashboard", body, tab="home", msg=msg, err=err))
 
     def cpanel_manager(self, c, u, pid, q, msg="", err=""):
         if not cpanel_access(c, u): return self.cpanel_lock(c, u, msg, err)
@@ -1336,7 +1414,7 @@ class H(BaseHTTPRequestHandler):
         document.getElementById('upDir').onchange=function(){{handle(this,'dir');}};
         document.getElementById('upZip').onchange=function(){{handle(this,'zip');}};
         </script>"""
-        return self.send_html(page(c, "File Manager", body, u, "cpanel", msg=msg, err=err))
+        return self.send_html(cpanel_page(c, u, "File Manager", body, tab="manager", msg=msg, err=err, pid=pid))
 
     def cpanel_edit(self, c, u, pid, q, msg="", err=""):
         if not cpanel_access(c, u): return self.cpanel_lock(c, u, msg, err)
@@ -1354,7 +1432,7 @@ class H(BaseHTTPRequestHandler):
         <form method=post action=/cpanel/{pid}/save><input type=hidden name=path value="{esc(path)}">
         <textarea name=content rows=18 style="font-family:monospace;font-size:13px">{esc(text)}</textarea>
         <button class=bigbtn>{icon("check",18)} Save করো</button></form></div>"""
-        return self.send_html(page(c, "Edit File", body, u, "cpanel", msg=msg, err=err))
+        return self.send_html(cpanel_page(c, u, "Edit File", body, tab="manager", msg=msg, err=err, pid=pid))
 
     def admin_body(self, c, tab):
         if tab == "users":

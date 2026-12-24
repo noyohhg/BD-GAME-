@@ -54,6 +54,9 @@ Admin-er kono password nai, shudhu `ADMIN_TELEGRAM_ID` mille Admin Panel khule.
 QuickPay Brand Key Admin Panel → Auto Deposit-e bosao (SMS Secret na).
 
 **cPanel (বড় সাইট hosting):**
+- cPanel **সম্পূর্ণ আলাদা page/design** — সাদা side menu (Dashboard / আমার সাইট /
+  নতুন সাইট / প্রতিটা সাইটের File Manager), member panel-এর bottom nav নেই।
+  Admin Panel-ও একইভাবে সম্পূর্ণ আলাদা page, নিজের side menu সহ।
 - Admin Panel → Plans: plan তৈরি/edit-এর সময় **cPanel থাকবে কিনা** ON/OFF আর
   **cPanel Storage MB** (0 = Unlimited) set করা যায়। Default Starter-এ cPanel নেই,
   Pro-তে 50 MB, Premium-এ 500 MB।
