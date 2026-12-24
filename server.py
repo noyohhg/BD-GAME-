@@ -167,24 +167,12 @@ def page(c, title, body, u=None, active="home", admin=False, msg="", err=""):
     ann = setting(c, "announcement")
     nav_items = [("/", "⌂", "হোম", "home"), ("/sites", "◎", "আমার সাইট", "sites"),
                  ("/deposit", "▭", "ডিপোজিট", "deposit"), ("/profile", "◉", "প্রোফাইল", "profile")]
-    if admin or (u and is_admin(u) and active not in ("home","sites","deposit","profile","create")):
-        nav_items.append(("/admin", "⚙", "Admin", "admin"))
     nav = "".join(f'<a class="{"act" if active==k else ""}" href="{h}"><i>{i}</i>{t}</a>' for h, i, t, k in nav_items)
     drawer = ""
-    if admin:
-        tabs = [("dash", "📊 Dashboard"), ("users", "👥 Users"), ("sites", "🌐 Sites"),
-                ("deposits", "💰 Deposits"), ("deposit-set", "⚡ Deposit Setting"),
-                ("settings", "🛠 Site Setting"), ("bot", "🤖 Mini Bot")]
-        cur = active
-        drawer = ('<div class=drawer id=drawer onclick="if(event.target==this)this.classList.remove(\'open\')">'
-                  '<div class=side><h3>⚙ Admin Panel</h3>' +
-                  "".join(f'<a class="{"act" if cur==k else ""}" href="/admin?tab={k}">{t}</a>' for k, t in tabs) +
-                  '<a href="/">← Member Panel</a></div></div>')
     return f"""<!doctype html><html lang=bn><head><meta charset=utf-8>
 <meta name=viewport content='width=device-width,initial-scale=1'><title>{esc(title)} | {name}</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script><style>{CSS}</style></head><body>
-<div class=wrap><div class=top>{'<button class=btns onclick="document.getElementById(\'drawer\').classList.add(\'open\')">☰</button>' if admin else ''}
-{f'<div class=avatar>{esc((u["name"] or "M")[:1].upper())}</div><div><h1>{esc(u["name"] or "Member")}</h1><div class=sub>ID: {esc(u["telegram_id"] or u["id"])}</div></div><div class=balpill>▭ {money(u["balance"])}</div>' if u else f'<div class=logo>{name[:1]}</div><div><h1>{name}</h1><div class=sub>{esc(setting(c,"welcome"))}</div></div>'}</div>
+<div class=wrap><div class=top>{f'<div class=avatar>{esc((u["name"] or "M")[:1].upper())}</div><div><h1>{esc(u["name"] or "Member")}</h1><div class=sub>ID: {esc(u["telegram_id"] or u["id"])}</div></div><div class=balpill>▭ {money(u["balance"])}</div>' if u else f'<div class=logo>{name[:1]}</div><div><h1>{name}</h1><div class=sub>{esc(setting(c,"welcome"))}</div></div>'}</div>
 {f'<div class=notice>📢 {esc(ann)}</div>' if ann else ''}
 {f'<div class=ok>{esc(msg)}</div>' if msg else ''}{f'<div class=err>{esc(err)}</div>' if err else ''}
 {body}</div>{drawer}<nav class=nav>{nav}</nav>
@@ -195,6 +183,89 @@ fetch('/api/tg-login',{{method:'POST',headers:{{'Content-Type':'application/json
 .then(r=>r.json()).then(d=>{{document.cookie='tg_tried=1;path=/;max-age=3600';if(d.ok)location.reload();}}).catch(()=>{{}});}}}}}}catch(e){{}}
 function copyTxt(t){{navigator.clipboard&&navigator.clipboard.writeText(t);alert('Copy hoyeche: '+t);}}
 </script></body></html>"""
+
+ADMIN_CSS = """
+@import url('https://fonts.googleapis.com/css2?family=Hind+Siliguri:wght@400;500;600;700&display=swap');
+*{box-sizing:border-box;font-family:'Hind Siliguri',system-ui,sans-serif;-webkit-tap-highlight-color:transparent}
+body{margin:0;background:#f3f5fb;color:#17203a;min-height:100vh}
+.aside{position:fixed;left:0;top:0;bottom:0;width:248px;background:#fff;border-right:1px solid #e3e8f5;padding:16px 13px;overflow:auto;z-index:60;transition:transform .25s}
+.abrand{display:flex;align-items:center;gap:10px;padding:4px 6px 14px;border-bottom:1px solid #edf0f8;margin-bottom:10px}
+.alogo{width:42px;height:42px;border-radius:13px;background:linear-gradient(135deg,#7c5cff,#2563eb);color:#fff;display:grid;place-items:center;font-size:20px;font-weight:700;flex:none}
+.abrand b{font-size:16px;line-height:1.2}.abrand span{display:block;font-size:11.5px;color:#7c5cff;font-weight:700;letter-spacing:.6px}
+.agroup{font-size:11px;font-weight:700;letter-spacing:1px;color:#94a3c4;margin:15px 8px 6px}
+.aside a{display:flex;align-items:center;gap:10px;color:#33415e;text-decoration:none;padding:10px;border-radius:13px;margin:3px 0;font-weight:600;font-size:14px}
+.aside a i{width:32px;height:32px;border-radius:10px;display:grid;place-items:center;font-style:normal;color:#fff;font-size:15px;flex:none}
+.aside a.act{background:#eef1ff;color:#4338ca}.aside a:hover{background:#f1f4ff}
+.amain{margin-left:248px;padding:0 16px 40px}
+.atop{position:sticky;top:0;background:rgba(243,245,251,.94);backdrop-filter:blur(8px);display:flex;align-items:center;gap:10px;padding:14px 2px;z-index:40}
+.atop h1{font-size:19px;margin:0}.abadge{background:linear-gradient(90deg,#7c5cff,#2563eb);color:#fff;font-size:11px;font-weight:700;padding:4px 11px;border-radius:99px}
+.menuBtn{display:none;background:#fff;border:1px solid #dfe5f3;border-radius:11px;padding:8px 12px;font-size:17px;cursor:pointer}
+.scrim{display:none}
+.acontent{max-width:760px;margin:auto}
+.card{background:#fff;border:1px solid #e3e8f5;border-radius:19px;padding:16px;margin:11px 0;box-shadow:0 3px 14px rgba(30,41,90,.05)}
+h2{font-size:18px;margin:8px 0}h3{margin:6px 0;font-size:16px}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:11px 0}
+.stat{background:#fff;border:1px solid #e3e8f5;border-radius:17px;padding:13px}
+.stat .ic{width:36px;height:36px;border-radius:11px;display:grid;place-items:center;font-size:17px;margin-bottom:8px;color:#fff}
+.stat b{font-size:18px;display:block;line-height:1.2}.stat span{font-size:12px;color:#7a86a8}
+.i1{background:linear-gradient(135deg,#7c5cff,#5b3df5)}.i2{background:linear-gradient(135deg,#06b6d4,#0891b2)}
+.i3{background:linear-gradient(135deg,#22c55e,#15803d)}.i4{background:linear-gradient(135deg,#f59e0b,#ea580c)}
+.i5{background:linear-gradient(135deg,#ec4899,#db2777)}.i6{background:linear-gradient(135deg,#3b82f6,#2563eb)}
+input,textarea,select{width:100%;padding:12px 14px;border-radius:13px;border:1px solid #d7def0;background:#f8faff;color:#17203a;margin:5px 0 11px;font-size:14.5px}
+input:focus,textarea:focus,select:focus{outline:2px solid #7c5cff;border-color:transparent}
+button,.btn{display:inline-block;background:linear-gradient(90deg,#7c5cff,#3b82f6);color:#fff;border:0;padding:10px 16px;border-radius:12px;font-weight:700;cursor:pointer;text-decoration:none;font-size:14px;margin:3px 2px}
+.bigbtn{width:100%;padding:14px;font-size:15.5px;text-align:center}
+.btn2{background:linear-gradient(90deg,#06b6d4,#2563eb)}.btn3{background:linear-gradient(90deg,#22c55e,#059669)}
+.btng{background:linear-gradient(90deg,#f59e0b,#ea580c)}.btnr{background:linear-gradient(90deg,#ef4444,#e11d48)}
+.btns{background:#eef1ff;color:#4338ca}a{color:#2563eb}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.small{font-size:12.5px;color:#7a86a8}.badge{display:inline-block;padding:2px 10px;border-radius:99px;font-size:12px;font-weight:700}
+.on{background:#dcfce7;color:#15803d}.off{background:#fee2e2;color:#b91c1c}.pend{background:#fef3c7;color:#b45309}
+.err{background:#fee2e2;border:1px solid #fecaca;border-radius:14px;padding:11px 14px;margin:10px 0}
+.ok{background:#dcfce7;border:1px solid #bbf7d0;border-radius:14px;padding:11px 14px;margin:10px 0}
+label{font-size:13.5px;font-weight:600;color:#47557a}.switch{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid #f0f3fa}
+.switch input{width:auto;transform:scale(1.35);accent-color:#7c5cff}
+.mono{word-break:break-all;font-size:13px}
+.shortcuts{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:11px 0}
+.shortcuts a{background:#fff;border:1px solid #e3e8f5;border-radius:17px;padding:14px 10px;text-align:center;text-decoration:none;color:#33415e;font-weight:700;font-size:13.5px}
+.shortcuts i{width:40px;height:40px;border-radius:13px;display:grid;place-items:center;margin:0 auto 8px;font-style:normal;color:#fff;font-size:18px}
+@media(max-width:820px){.aside{transform:translateX(-105%);box-shadow:0 0 40px rgba(0,0,0,.2)}
+.aside.open{transform:none}.amain{margin-left:0}.menuBtn{display:block}
+.scrim.open{display:block;position:fixed;inset:0;background:rgba(15,23,42,.45);z-index:55}}
+@media(max-width:430px){.grid,.shortcuts{grid-template-columns:repeat(2,1fr)}}
+"""
+
+ADMIN_MENU = [
+    ("MAIN", [("dash", "📊", "i6", "Dashboard"), ("users", "👥", "i1", "Users"),
+              ("sites", "🌐", "i2", "সব Sites")]),
+    ("DEPOSIT", [("deposits", "💰", "i5", "Deposits"), ("auto-deposit", "⚡", "i3", "Auto Deposit"),
+                 ("manual-deposit", "✋", "i4", "Manual Deposit")]),
+    ("SYSTEM", [("settings", "🛠", "i1", "Site Setting"), ("bot", "🤖", "i2", "Mini Bot")]),
+]
+ADMIN_TITLES = {k: t for _, items in ADMIN_MENU for k, _, _, t in items}
+
+def admin_page(c, tab, body, msg="", err=""):
+    """Admin Panel সম্পূর্ণ আলাদা page: সাদা design, side menu, member nav নেই।"""
+    if tab == "deposit-set": tab = "auto-deposit"
+    if tab not in ADMIN_TITLES: tab = "dash"
+    menu = ""
+    for group, items in ADMIN_MENU:
+        menu += f'<div class=agroup>{group}</div>'
+        for k, icon, cls, t in items:
+            menu += f'<a class="{"act" if tab==k else ""}" href="/admin?tab={k}"><i class={cls}>{icon}</i>{t}</a>'
+    name = esc(setting(c, "site_name"))
+    return f"""<!doctype html><html lang=bn><head><meta charset=utf-8>
+<meta name=viewport content='width=device-width,initial-scale=1'><title>Admin Panel | {name}</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script><style>{ADMIN_CSS}</style></head><body>
+<div class=scrim id=scrim onclick="toggleSide(0)"></div>
+<aside class=aside id=aside><div class=abrand><div class=alogo>⚙</div>
+<div><b>{name}</b><span>ADMIN PANEL</span></div></div>{menu}
+<div class=agroup>MEMBER</div><a href="/"><i class=i6>🏠</i>Member Panel</a></aside>
+<div class=amain><div class=atop><button class=menuBtn onclick="toggleSide(1)">☰</button>
+<h1>{esc(ADMIN_TITLES[tab])}</h1><span class=abadge>ADMIN</span></div>
+<div class=acontent>{f'<div class=ok>{esc(msg)}</div>' if msg else ''}{f'<div class=err>{esc(err)}</div>' if err else ''}{body}</div></div>
+<script>try{{var tg=window.Telegram&&Telegram.WebApp;if(tg){{tg.ready();tg.expand();}}}}catch(e){{}}
+function toggleSide(o){{document.getElementById('aside').classList.toggle('open',!!o);
+document.getElementById('scrim').classList.toggle('open',!!o);}}</script></body></html>"""
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -350,12 +421,12 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
             <h2>{esc(u['name'] or 'Member')}</h2><div class=sub>ID: {esc(u['telegram_id'] or u['id'])}</div></div>
             <div class=hero><div class=lab>আমার ব্যালেন্স</div><div class=amt>{money(u['balance'])}</div>
             <div class=row><a class=wbtn href=/deposit>＋ ডিপোজিট</a><a class=gbtn href=/sites>আমার সাইট ({n})</a></div></div>
-            {'<a class="btn btng bigbtn" href=/admin>⚙ Admin Panel</a>' if is_admin(u) else ''}"""
+"""
             return self.send_html(page(c, "Profile", body, u, "profile", msg=msg, err=err))
         if p == "/admin":
             if not is_admin(u):
                 return self.send_html(page(c, "Admin", "<div class=card><h2>শুধু Admin ঢুকতে পারবে</h2><p class=small>Mini bot থেকে /admin দিলে Admin Telegram ID মিললেই Panel খুলবে।</p></div>", u, "admin"), 403)
-            return self.send_html(page(c, "Admin Panel", self.admin_body(c, q.get("tab", "dash")), u, q.get("tab", "dash"), admin=True, msg=msg, err=err))
+            tab = q.get("tab", "dash"); return self.send_html(admin_page(c, tab, self.admin_body(c, tab), msg=msg, err=err))
         m = re.match(r"^/admin/(ban|del-user|toggle-site|del-site|dep-approve|dep-reject)/(.+)$", p)
         if m:
             if not is_admin(u): return self.send_html("403", 403)
@@ -411,21 +482,25 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
                 <span class="badge {badge}">{esc(d['status'])}</span>
                 <div class=small>#{d['id']} · {esc(d['email'])} · TrxID {esc(d['trx_id'] or '-')}</div>{act}</div>"""
             return "<h2>💰 Deposits</h2>" + (rows or "<div class=card>Deposit নেই</div>")
-        if tab == "deposit-set":
+        if tab in ("deposit-set", "auto-deposit"):
             key = setting(c, "quickpay_brand_key")
-            return f"""<h2>⚡ Deposit Setting</h2><div class=card>
-            <form method=post action=/admin/deposit-settings>
-            <div class=switch><label>Auto Deposit (QuickPay) ON</label><input type=checkbox name=auto_on {'checked' if setting(c,'auto_on')=='1' else ''}></div>
-            <div class=switch><label>Manual Deposit ON</label><input type=checkbox name=manual_on {'checked' if setting(c,'manual_on')=='1' else ''}></div>
+            return f"""<div class=card><h2>⚡ Auto Deposit (QuickPay)</h2>
+            <form method=post action=/admin/deposit-settings><input type=hidden name=tab value=auto-deposit>
+            <div class=switch><label>Auto Deposit ON</label><input type=checkbox name=auto_on {'checked' if setting(c,'auto_on')=='1' else ''}></div>
             <label>QuickPay Brand Key (SMS Secret না) — {'সেট আছে ••••'+esc(key[-4:]) if key else 'সেট নেই'}</label>
             <input name=brand_key placeholder="নতুন Brand Key বসালে যাচাই করে সেভ হবে">
             <label>Minimum deposit (৳)</label><input name=deposit_min type=number step=any value="{esc(setting(c,'deposit_min'))}">
             <label>Maximum deposit (৳)</label><input name=deposit_max type=number step=any value="{esc(setting(c,'deposit_max'))}">
-            <label>bKash number (manual)</label><input name=bkash_number value="{esc(setting(c,'bkash_number'))}">
-            <label>Nagad number (manual)</label><input name=nagad_number value="{esc(setting(c,'nagad_number'))}">
-            <label>Rocket number (manual)</label><input name=rocket_number value="{esc(setting(c,'rocket_number'))}">
             <button>Save</button> <button class=btn2 formaction=/admin/check-key>CHECK BRAND KEY</button></form>
             <p class=small>Callback URL: <span class=mono>{esc(PUBLIC_URL)}/quickpay/callback</span></p></div>"""
+        if tab == "manual-deposit":
+            return f"""<div class=card><h2>✋ Manual Deposit</h2>
+            <form method=post action=/admin/deposit-settings><input type=hidden name=tab value=manual-deposit>
+            <div class=switch><label>Manual Deposit ON</label><input type=checkbox name=manual_on {'checked' if setting(c,'manual_on')=='1' else ''}></div>
+            <label>bKash number</label><input name=bkash_number value="{esc(setting(c,'bkash_number'))}">
+            <label>Nagad number</label><input name=nagad_number value="{esc(setting(c,'nagad_number'))}">
+            <label>Rocket number</label><input name=rocket_number value="{esc(setting(c,'rocket_number'))}">
+            <button class=bigbtn>Save</button></form></div>"""
         if tab == "settings":
             return f"""<h2>🛠 Site Setting</h2><div class=card><form method=post action=/admin/settings>
             <label>Site name</label><input name=site_name value="{esc(setting(c,'site_name'))}">
@@ -460,8 +535,15 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
         <div class=switch><label>Manual Deposit</label><input type=checkbox name=manual_on {'checked' if setting(c,'manual_on')=='1' else ''}></div>
         <div class=switch><label>Maintenance (member কাজ বন্ধ)</label><input type=checkbox name=maintenance {'checked' if setting(c,'maintenance')=='1' else ''}></div>
         <button class=bigbtn>Save</button></form></div>
-        <div class=card><div class=row><a class="btn btng" href="/admin?tab=deposits">Deposit দেখো</a>
-        <a class="btn btn2" href="/admin?tab=users">Users</a><a class="btn" href="/admin?tab=settings">Setting</a></div></div>"""
+        <div class=shortcuts>
+        <a href="/admin?tab=users"><i class=i1>👥</i>Users</a>
+        <a href="/admin?tab=sites"><i class=i2>🌐</i>সব Sites</a>
+        <a href="/admin?tab=deposits"><i class=i5>💰</i>Deposits</a>
+        <a href="/admin?tab=auto-deposit"><i class=i3>⚡</i>Auto Deposit</a>
+        <a href="/admin?tab=manual-deposit"><i class=i4>✋</i>Manual Deposit</a>
+        <a href="/admin?tab=settings"><i class=i1>🛠</i>Site Setting</a>
+        <a href="/admin?tab=bot"><i class=i2>🤖</i>Mini Bot</a>
+        <a href="/"><i class=i6>🏠</i>Member Panel</a></div>"""
 
     def auto_verify(self, c, u, dep_id):
         d = c.execute("SELECT * FROM deposits WHERE id=? AND user_id=?", (dep_id, u["id"])).fetchone()
@@ -608,23 +690,26 @@ var d=atob("{enc}");document.open();document.write(decodeURIComponent(escape(d))
                 new_key = re.sub(r"\s+", "", f.get("brand_key", ""))
                 if p == "/admin/check-key":
                     key = new_key or setting(c, "quickpay_brand_key")
-                    if not key: return self.redirect("/admin?tab=deposit-set&err=" + quote("Brand Key সেট নেই"))
+                    if not key: return self.redirect("/admin?tab=auto-deposit&err=" + quote("Brand Key সেট নেই"))
                     code, r = qp_call("/api/payment/key-check", key, {})
                     ok = code == 200 and r.get("ok")
-                    return self.redirect("/admin?tab=deposit-set&" + ("msg=" if ok else "err=") +
+                    return self.redirect("/admin?tab=auto-deposit&" + ("msg=" if ok else "err=") +
                                          quote(r.get("msg") or ("Brand Key ঠিক আছে" if ok else "Brand Key ভুল — এটা Brand Key তো, SMS Secret না তো?")))
                 if new_key:
                     code, r = qp_call("/api/payment/key-check", new_key, {})
                     if not (code == 200 and r.get("ok")):
                         c.close()
-                        return self.redirect("/admin?tab=deposit-set&err=" + quote(
+                        return self.redirect("/admin?tab=auto-deposit&err=" + quote(
                             (r.get("msg") or "Brand Key ভুল") + " — সেভ হয়নি। QuickPay Profile/API page থেকে Brand Key কপি করো, SMS Secret না।"))
                     set_setting(c, "quickpay_brand_key", new_key)
                 for k in ("deposit_min", "deposit_max", "bkash_number", "nagad_number", "rocket_number"):
-                    set_setting(c, k, f.get(k, ""))
-                set_setting(c, "auto_on", "1" if f.get("auto_on") else "0")
-                set_setting(c, "manual_on", "1" if f.get("manual_on") else "0")
-                c.commit(); c.close(); return self.redirect("/admin?tab=deposit-set&msg=" + quote("Deposit setting save হয়েছে"))
+                    if k in f: set_setting(c, k, f.get(k, ""))
+                if f.get("tab") == "manual-deposit":
+                    set_setting(c, "manual_on", "1" if f.get("manual_on") else "0")
+                else:
+                    set_setting(c, "auto_on", "1" if f.get("auto_on") else "0")
+                c.commit(); c.close()
+                return self.redirect(f"/admin?tab={f.get('tab','auto-deposit')}&msg=" + quote("Save হয়েছে"))
             m = re.match(r"^/admin/(ban|del-user|toggle-site|del-site|dep-approve|dep-reject)/(.+)$", p)
             if m:
                 act, ident = m.groups()
