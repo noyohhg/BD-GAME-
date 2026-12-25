@@ -10,7 +10,7 @@ Session 12 ghonta, notun Telegram login-e purono session batil. CSP/sandbox
 site, CSRF, session hash+expiry, rate limit, security header.
 Plan system: admin plan banay (name/price/days/site limit + cPanel ON/OFF + storage MB),
 member plan kine hosting kore. cPanel plan-e thaklei khulbe, na hole lock page.
-cPanel sompurno alada page/design (side menu, member bottom nav nai; Admin Panel-o alada),
+cPanel sompurno alada page/design (side menu + niche Home/Menu; Admin Panel-o alada),
 file manager (upload/edit/delete/folder/ZIP), multi-file boro site /h/<id>/ link-e chole.
 Deposit manual + QuickPay auto, balance diye plan kena.
 Admin Panel full control. Python stdlib + SQLite.
@@ -33,8 +33,9 @@ hoy na, code-e token thakleo muche dewa hoy.
 Bot Hosting notun alada page-ei khule, sob bot hosting okhanei. Member
 panel-e (member/cPanel/Bot Hosting page) Admin Panel-er kono link/button
 nai — Admin Panel shudhu bot-e /admin command diye khule.
-Bot Hosting/cPanel page-e welcome message + Member Panel/Home button thake
-(Admin Panel > Site Setting theke welcome lekha set kora jay).
+Bot Hosting/cPanel page-e welcome message (Welcome to cPanel/Bot Hosting,
+Home/Member Panel button diye jete paren) + niche Home+Menu button thake
+(Menu chap dile side menu khule; Admin > Site Setting theke welcome set kora jay).
 Home-e AutoPay-er moto samne sob dorkari button (Bot Hosting, Site Hosting,
 cPanel, Plan, Deposit, Gift Code, Refer) — konta dekhabe Admin set kore.
 Gift Code: Admin Panel theke code banano jay (balance and/or plan, max use,
@@ -888,6 +889,12 @@ var i=document.createElement('input');i.type='hidden';i.name='_csrf';i.value=m.c
 
 
 CPANEL_CSS = ADMIN_CSS + """
+.amain{padding-bottom:104px}
+.nav{position:fixed;left:50%;transform:translateX(-50%);width:min(560px,100%);bottom:0;background:rgba(255,255,255,.97);border-top:1px solid #e3ebff;display:flex;justify-content:space-around;padding:8px 6px calc(8px + env(safe-area-inset-bottom));z-index:50;box-shadow:0 -4px 20px rgba(20,50,120,.08)}
+.nav a{color:#68779c;text-decoration:none;font-size:12px;text-align:center;padding:6px 34px;border-radius:14px;font-weight:700}
+.nav a svg{display:block;margin:0 auto 2px}
+.nav a.act{color:#fff;background:linear-gradient(120deg,#155eef,#7c3aed);box-shadow:0 6px 16px rgba(21,94,239,.35)}
+@media(min-width:821px){.nav{left:calc(248px + (100% - 248px)/2);width:min(760px,calc(100% - 280px));border:1px solid #e3ebff;border-bottom:0;border-radius:18px 18px 0 0}}
 .hero{background:linear-gradient(120deg,#047857,#155eef 65%,#7c3aed);border-radius:22px;padding:20px;margin:11px 0;position:relative;overflow:hidden;box-shadow:0 10px 26px rgba(4,120,87,.3);color:#fff}
 .hero .lab{font-size:14px;color:#bbf7d0;font-weight:600}.hero .amt{font-size:27px;font-weight:700;line-height:1.2;margin:2px 0 12px;color:#fff}
 .wbtn{background:linear-gradient(90deg,#ffd23e,#f5a623);color:#5c3d00!important;padding:9px 17px;border-radius:12px;font-weight:700;text-decoration:none;font-size:14px;display:inline-flex;gap:7px;align-items:center}
@@ -911,14 +918,22 @@ def welcome_banner(c, u, kind):
         txt, grad, bord, btncls, label = setting(c,"cpanel_welcome"), "linear-gradient(120deg,#ecfdf5,#eff6ff)", "#6ee7b7", "btn3", "cPanel"
     nm = esc(", " + (u["name"] or "Member")) if u else ""
     return (f'<div class=card style="background:{grad};border-color:{bord}">'
-            f'<b>Welcome{nm} — {label}</b>'
-            f'<p class=small style="color:#33456e;font-size:13.5px;margin:6px 0 10px">{esc(txt)}</p>'
+            f'<b>Welcome to {label}{nm}</b>'
+            f'<p class=small style="color:#33456e;font-size:13.5px;margin:6px 0 4px">{esc(txt)}</p>'
+            f'<p class=small style="color:#33456e;font-size:13.5px;margin:0 0 10px">'
+            f'আপনি এখন {label}-এ আছেন। Home বাটন চাপ দিয়ে Home-এ, '
+            f'বা Member Panel বাটন চাপ দিয়ে Member Panel-এ যেতে পারেন।</p>'
             f'<div class=row><a class="btn {btncls}" href="/">{icon("home",16)}Member Panel</a>'
             f'<a class="btn btn2" href="/">{icon("home",16)}Home</a>'
             f'<a class="btn btng" href=/plan>{icon("crown",16)}Plan</a></div></div>')
 
+def bottom_home_menu():
+    """cPanel / Bot Hosting আলাদা page-এর নিচে Home + Menu (Menu = side menu খুলবে)।"""
+    return (f'<nav class=nav><a href="/">{icon("home",22)}Home</a>'
+            f'<a href="#" onclick="toggleSide(1);return false;">{icon("menu",22)}Menu</a></nav>')
+
 def cpanel_page(c, u, title, body, tab="home", msg="", err="", pid=""):
-    """cPanel সম্পূর্ণ আলাদা page: সাদা design, side menu, member bottom nav / Admin menu নেই।
+    """cPanel সম্পূর্ণ আলাদা page: সাদা design, side menu, নিচে Home+Menu, Admin menu নেই।
     File Manager-ও এই আলাদা page-এর ভিতরেই চলবে।"""
     name = esc(setting(c, "site_name"))
     try: photo = u["photo_url"] if u else ""
@@ -964,7 +979,7 @@ def cpanel_page(c, u, title, body, tab="home", msg="", err="", pid=""):
 <div class=small>{esc(uname + " · " if uname else "")}ID: {esc(u["telegram_id"] or u["id"]) if u else ""}</div></div></div>{menu}</aside>
 <div class=amain><div class=atop><button class=menuBtn onclick="toggleSide(1)">{icon("menu",20)}</button>
 <h1>{esc(title)}</h1><span class=abadge style="background:linear-gradient(90deg,#00c853,#047857)">cPanel</span></div>
-<div class=acontent>{welcome_banner(c,u,"cpanel")}{f'<div class=ok>{esc(msg)}</div>' if msg else ''}{f'<div class=err>{esc(err)}</div>' if err else ''}{body}</div></div>
+<div class=acontent>{welcome_banner(c,u,"cpanel")}{f'<div class=ok>{esc(msg)}</div>' if msg else ''}{f'<div class=err>{esc(err)}</div>' if err else ''}{body}</div></div>{bottom_home_menu()}
 <script>{TG_LOGIN_JS}
 function toggleSide(o){{document.getElementById('aside').classList.toggle('open',!!o);
 document.getElementById('scrim').classList.toggle('open',!!o);}}
@@ -993,7 +1008,7 @@ textarea.code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px}
 
 def bot_page(c, u, title, body, tab="home", msg="", err="", pid=""):
     """Bot Hosting সম্পূর্ণ আলাদা page: mini app-এর মধ্যে নতুন page, সাদা design,
-    side menu, member bottom nav / Admin menu নেই।"""
+    side menu, নিচে Home+Menu, Admin menu নেই।"""
     name = esc(setting(c, "site_name"))
     try: photo = u["photo_url"] if u else ""
     except Exception: photo = ""
@@ -1041,7 +1056,7 @@ def bot_page(c, u, title, body, tab="home", msg="", err="", pid=""):
 <div class=small>{esc(uname + " · " if uname else "")}ID: {esc(u["telegram_id"] or u["id"]) if u else ""}</div></div></div>{menu}</aside>
 <div class=amain><div class=atop><button class=menuBtn onclick="toggleSide(1)">{icon("menu",20)}</button>
 <h1>{esc(title)}</h1><span class=abadge style="background:linear-gradient(90deg,#f43f8e,#c2185b)">Bot Hosting</span></div>
-<div class=acontent>{welcome_banner(c,u,"bot")}{f'<div class=ok>{esc(msg)}</div>' if msg else ''}{f'<div class=err>{esc(err)}</div>' if err else ''}{body}</div></div>
+<div class=acontent>{welcome_banner(c,u,"bot")}{f'<div class=ok>{esc(msg)}</div>' if msg else ''}{f'<div class=err>{esc(err)}</div>' if err else ''}{body}</div></div>{bottom_home_menu()}
 <script>{TG_LOGIN_JS}
 function toggleSide(o){{document.getElementById('aside').classList.toggle('open',!!o);
 document.getElementById('scrim').classList.toggle('open',!!o);}}
