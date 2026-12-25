@@ -780,8 +780,8 @@ async function hostingCreate(btn){{
       headers:{{'Content-Type':'application/json','X-CSRF':csrf}},body:JSON.stringify(payload)}});
     var j=await r.json().catch(function(){{return {{}};}});
     if(!r.ok||!j.ok)throw new Error(j.msg||'Hosting হয়নি, আবার চেষ্টা করো।');
-    msg.textContent='হয়ে গেছে! লিংক: '+j.link;
-    setTimeout(function(){{location.href='/sites?msg='+encodeURIComponent('All Coding Hosting তৈরি: '+j.link);}},900);
+    msg.textContent='হয়ে গেছে! Member লিংক: '+(j.member_link||j.link)+(j.admin_link?' | Admin লিংক: '+j.admin_link:'');
+    setTimeout(function(){{location.href='/sites?msg='+encodeURIComponent('Hosting তৈরি! Member: '+(j.member_link||j.link)+(j.admin_link?' Admin: '+j.admin_link:''));}},1600);
   }}catch(e){{msg.style.color='#be123c';msg.textContent=e.message;btn.disabled=false;}}
 }}
 </script></body></html>"""
@@ -1714,6 +1714,122 @@ def bot_monitor():
         time.sleep(5)
 
 
+
+# ---------- PHP hosting: ZIP-e index.php thakle auto run, member+admin link ----------
+_php_locks = {}
+_php_locks_guard = threading.Lock()
+def php_binary():
+    for n in ("php-cgi", "php-cgi8.4", "php-cgi8.3", "php-cgi8.2", "php-cgi8.1", "php"):
+        b = shutil.which(n)
+        if b: return b
+    return ""
+def php_site_dir(pid):
+    return os.path.join(DATA, "php_sites", re.sub(r"[^A-Za-z0-9]", "", pid))
+def php_links(c, pid):
+    """index.php thakle member link, admin page thakle admin link-o."""
+    row = c.execute("SELECT content FROM cpanel_files WHERE project_id=? AND path='index.php' AND is_dir=0",
+                    (pid,)).fetchone()
+    if not row: return "", ""
+    base = (PUBLIC_URL or "") + f"/h/{pid}/"
+    code = bytes(row["content"] or b"").decode(errors="ignore")
+    admin = base + "index.php?p=admin" if ("p=admin" in code or "'admin'" in code or '"admin"' in code) else ""
+    return base, admin
+def php_materialize(c, pid):
+    root = php_site_dir(pid)
+    os.makedirs(root, exist_ok=True)
+    for _d in (DATA, os.path.dirname(root), root):
+        try: os.chmod(_d, 0o755)
+        except Exception: pass
+    manifest_path = os.path.join(root, ".deployx_manifest.json")
+    try: old = json.load(open(manifest_path))
+    except Exception: old = {}
+    new = {}
+    for r in c.execute("SELECT path,content FROM cpanel_files WHERE project_id=? AND is_dir=0", (pid,)):
+        rel = clean_rel_path(r["path"])
+        if not rel: continue
+        data = bytes(r["content"] or b"")
+        h = hashlib.sha256(data).hexdigest(); new[rel] = h
+        dest = os.path.join(root, rel)
+        if old.get(rel) != h or not os.path.isfile(dest):
+            os.makedirs(os.path.dirname(dest) or root, exist_ok=True)
+            with open(dest, "wb") as fh: fh.write(data)
+    for rel in old:
+        if rel not in new:
+            try: os.remove(os.path.join(root, rel))
+            except Exception: pass
+    os.makedirs(os.path.join(root, ".sessions"), exist_ok=True)
+    os.makedirs(os.path.join(root, "uploads"), exist_ok=True)
+    with open(manifest_path, "w") as fh: json.dump(new, fh)
+    if os.geteuid() == 0:
+        for dp, dns, fns in os.walk(root):
+            try: os.chown(dp, 65534, 65534); os.chmod(dp, 0o755)
+            except Exception: pass
+            for fn in fns:
+                try: os.chown(os.path.join(dp, fn), 65534, 65534)
+                except Exception: pass
+    return root
+def php_run(c, pid, script_rel, method, query, headers, body, request_uri):
+    binary = php_binary()
+    if not binary: return 503, [("Content-Type", "text/html; charset=utf-8")], "PHP server ekhono ready na, ektu pore try koro।".encode()
+    with _php_locks_guard:
+        lock = _php_locks.setdefault(pid, threading.Lock())
+    with lock:
+        root = php_materialize(c, pid)
+        script = os.path.join(root, script_rel)
+        env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": root, "TMPDIR": "/tmp",
+               "REQUEST_METHOD": method, "SCRIPT_FILENAME": script,
+               "SCRIPT_NAME": f"/h/{pid}/{script_rel}", "PHP_SELF": f"/h/{pid}/{script_rel}",
+               "REQUEST_URI": request_uri, "QUERY_STRING": query,
+               "DOCUMENT_ROOT": root, "SERVER_NAME": urlparse(PUBLIC_URL).netloc or "localhost",
+               "SERVER_PROTOCOL": "HTTP/1.1", "GATEWAY_INTERFACE": "CGI/1.1",
+               "REDIRECT_STATUS": "200", "HTTPS": "on" if PUBLIC_URL.startswith("https://") else ""}
+        for k, v in headers.items():
+            key = k.upper().replace("-", "_")
+            if key == "CONTENT_TYPE": env["CONTENT_TYPE"] = v
+            elif key == "CONTENT_LENGTH": env["CONTENT_LENGTH"] = v
+            elif key not in ("HOST",): env["HTTP_" + key] = v
+        env.setdefault("CONTENT_LENGTH", str(len(body or b"")))
+        def drop():
+            if os.geteuid() == 0:
+                os.setgroups([]); os.setgid(65534); os.setuid(65534)
+            if resource:
+                resource.setrlimit(resource.RLIMIT_CPU, (20, 20))
+                resource.setrlimit(resource.RLIMIT_FSIZE, (25*1024*1024, 25*1024*1024))
+        cmd = [binary, "-d", f"open_basedir={root}:/tmp",
+               "-d", "disable_functions=exec,shell_exec,system,passthru,popen,proc_open,proc_close,pcntl_exec",
+               "-d", "display_errors=0", "-d", "log_errors=1", "-d", "expose_php=0",
+               "-d", f"session.save_path={root}/.sessions",
+               "-d", f"session.cookie_path=/h/{pid}/",
+               "-d", "upload_max_filesize=10M", "-d", "post_max_size=12M",
+               "-d", "memory_limit=128M", "-d", "max_execution_time=25"]
+        if "cgi" not in os.path.basename(binary): cmd.append(script)
+        try:
+            pr = subprocess.run(cmd, input=body or b"", stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, cwd=os.path.dirname(script) or root,
+                                env=env, timeout=35, preexec_fn=drop)
+            out = pr.stdout or b""
+        except subprocess.TimeoutExpired:
+            return 504, [("Content-Type", "text/html; charset=utf-8")], "PHP site timeout — abar try koro।".encode()
+        except Exception:
+            return 500, [("Content-Type", "text/html; charset=utf-8")], "PHP site run hoyni — abar try koro।".encode()
+    # CGI header alada koro
+    head, sep, payload = out.partition(b"\r\n\r\n")
+    if not sep: head, sep, payload = out.partition(b"\n\n")
+    if not sep: return 200, [("Content-Type", "text/html; charset=utf-8")], out
+    status, hdrs = 200, []
+    for line in head.decode(errors="ignore").splitlines():
+        if ":" not in line: continue
+        k, v = line.split(":", 1); k, v = k.strip(), v.strip()
+        if k.lower() == "status":
+            try: status = int(v.split()[0])
+            except Exception: pass
+        elif k.lower() not in ("content-length", "x-content-type-options",
+                               "content-security-policy", "strict-transport-security"):
+            hdrs.append((k, v))
+    if not any(k.lower() == "content-type" for k, _ in hdrs):
+        hdrs.append(("Content-Type", "text/html; charset=utf-8"))
+    return status, hdrs, payload
+
 class H(BaseHTTPRequestHandler):
     server_version = "Server"; sys_version = ""
     _csp = ("default-src 'self'; script-src 'self' 'unsafe-inline' https://telegram.org; "
@@ -1803,6 +1919,94 @@ class H(BaseHTTPRequestHandler):
         <a class="btn bigbtn btn3" href="/?recheck=1">{icon("check",18)} Join করেছি, আবার চেক করো</a>"""
         return self.send_html(page(c, "Channel Join", body, u, "home"))
 
+
+    def send_raw(self, code, hdrs, body):
+        self._csp = ("sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads; "
+                     "default-src * data: blob: 'unsafe-inline' 'unsafe-eval'; frame-ancestors *")
+        self.send_response(code)
+        for k, v in hdrs: self.send_header(k, v)
+        self.send_header("Content-Length", str(len(body))); self.end_headers()
+        if self.command != "HEAD": self.wfile.write(body)
+    def serve_h(self, c, p, q, raw=b""):
+        rest = p[3:].strip("/")
+        pid, _, fpath = rest.partition("/")
+        if pid and p == f"/h/{pid}":
+            return self.redirect(f"/h/{pid}/" + (("?" + urlparse(self.path).query) if urlparse(self.path).query else ""))
+        proj = c.execute("""SELECT pr.*,u.banned,u.plan_id,u.plan_name,u.plan_until,u.plan_sites,
+                            u.plan_cpanel,u.plan_storage_mb,u.telegram_id owner_tg
+                            FROM cpanel_projects pr JOIN users u ON u.id=pr.user_id
+                            WHERE pr.id=? AND pr.enabled=1""", (pid,)).fetchone()
+        if not proj or proj["banned"]:
+            return self.send_html(gate_html(c, "সাইট পাওয়া যায়নি / বন্ধ আছে।"), 404)
+        owner = {k: proj[k] for k in ("plan_id","plan_name","plan_until","plan_sites",
+                                      "plan_cpanel","plan_storage_mb")}
+        owner["telegram_id"] = proj["owner_tg"]
+        kind = proj["kind"] or "cpanel"
+        allowed = cpanel_access(c, owner) if kind == "cpanel" else \
+            (str(owner["telegram_id"]) == str(ADMIN_TG_ID) or
+             (setting(c, "site_hosting_on") == "1" and plan_info(c, owner)["active"]))
+        if not allowed:
+            return self.send_html(gate_html(c, "এই সাইটের plan-এর মেয়াদ শেষ / hosting বন্ধ আছে।"), 403)
+        if not self.rate_ok("site", 600): return self.send_html("429", 429)
+        want = clean_rel_path(fpath, allow_empty=True)
+        if want is None: return self.send_html(gate_html(c, "ভুল লিংক।"), 404)
+        # PHP app-er nijer database/session/source kokhonoi download hobe na
+        if want.lower().endswith((".db", ".sqlite", ".sqlite3")) or want.startswith("."):
+            return self.send_html("403", 403)
+        candidates = [want] if want else ["index.php", "index.html", "index.htm"]
+        if want and "." not in want.rsplit("/", 1)[-1]:
+            candidates += [want + "/index.php", want + "/index.html", want + ".php", want + ".html"]
+        row = None
+        for cand in candidates:
+            row = c.execute("SELECT * FROM cpanel_files WHERE project_id=? AND path=? AND is_dir=0",
+                            (pid, cand)).fetchone()
+            if row: want = cand; break
+        if not row and not want:
+            allf = c.execute("SELECT path,size FROM cpanel_files WHERE project_id=? AND is_dir=0 ORDER BY path",
+                             (pid,)).fetchall()
+            if len(allf) == 1:
+                want = allf[0]["path"]
+                row = c.execute("SELECT * FROM cpanel_files WHERE project_id=? AND path=? AND is_dir=0",
+                                (pid, want)).fetchone()
+            elif allf:
+                lis = "".join(f'<li><a href="{quote(r["path"])}">{esc(r["path"])}</a> '
+                              f'<span style="color:#888">{fmt_bytes(r["size"])}</span></li>' for r in allf)
+                c.close()
+                return self.send_html("<!doctype html><meta charset=utf-8>"
+                    "<meta name=viewport content='width=device-width,initial-scale=1'>"
+                    f"<title>{esc(proj['name'])}</title><body style='font-family:sans-serif;margin:28px'>"
+                    f"<h2>{esc(proj['name'])}</h2><ul>{lis}</ul></body>")
+        if not row:
+            # PHP app upload kora file (uploads/...) materialized folder theke
+            root = php_site_dir(pid); fp = os.path.join(root, want)
+            if want and os.path.isfile(fp) and file_ext(want) not in SERVER_CODE_EXT and \
+               os.path.realpath(fp).startswith(os.path.realpath(root) + os.sep):
+                data = open(fp, "rb").read()
+                ctype = mimetypes.guess_type(want)[0] or "application/octet-stream"
+                c.close(); return self.send_bytes(data, ctype, cache=60)
+            return self.send_html(gate_html(c, "ফাইল পাওয়া যায়নি: " + (want or "index.php")), 404)
+        if file_ext(want) == "php":
+            c.execute("UPDATE cpanel_projects SET views=views+1 WHERE id=?", (pid,)); c.commit()
+            status, hdrs, payload = php_run(c, pid, want, self.command,
+                urlparse(self.path).query, self.headers, raw, self.path)
+            c.close(); return self.send_raw(status, hdrs, payload)
+        if file_ext(want) in SERVER_CODE_EXT:
+            c.close()
+            return self.send_html(gate_html(c, "এটা server code — PHP ছাড়া অন্য server code এই hosting-এ run হবে না।"))
+        self._csp = ("sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads; "
+                     "default-src * data: blob: 'unsafe-inline' 'unsafe-eval'; frame-ancestors *")
+        if want.lower().endswith((".html", ".htm")):
+            c.execute("UPDATE cpanel_projects SET views=views+1 WHERE id=?", (pid,)); c.commit()
+            html = make_loader(c, f"h:{pid}:{want}")
+            c.close(); return self.send_html(html)
+        data = bytes(row["content"] or b"")
+        ctype = mimetypes.guess_type(want)[0] or "application/octet-stream"
+        if want.lower().endswith(".js"): ctype = "text/javascript"
+        elif want.lower().endswith(".css"): ctype = "text/css"
+        elif want.lower().endswith(".svg"): ctype = "image/svg+xml"
+        dl = want.rsplit("/", 1)[-1] if file_ext(want) in \
+            {"zip","rar","7z","tar","gz","doc","docx","xls","xlsx","ppt","pptx","odt","apk","bin"} else ""
+        c.close(); return self.send_bytes(data, ctype, cache=60, download_name=dl)
     # ---------- GET ----------
     def do_GET(self):
         uq = urlparse(self.path); p = uq.path; q = {k: v[0] for k, v in parse_qs(uq.query).items()}
@@ -1833,7 +2037,7 @@ class H(BaseHTTPRequestHandler):
                 bots_running = sum(1 for e in _bot_procs.values() if e["proc"].poll() is None)
             return self.send_json({"ok": True, "service": "html-hosting", "db_on_volume": DATA == "/data",
                                    "bot_configured": bool(BOT_TOKEN), "public_url": bool(PUBLIC_URL),
-                                   "bots_running": bots_running})
+                                   "bots_running": bots_running, "php": bool(php_binary())})
         if p.startswith("/s/"):
             sid = p[3:].strip("/")
             r = c.execute("""SELECT s.*,u.telegram_id owner_tg FROM sites s JOIN users u ON u.id=s.user_id
@@ -1851,71 +2055,7 @@ class H(BaseHTTPRequestHandler):
             html = make_loader(c, sid)
             c.close(); return self.send_html(html)
         if p == "/h" or p.startswith("/h/"):
-            rest = p[3:].strip("/")
-            pid, _, fpath = rest.partition("/")
-            proj = c.execute("""SELECT pr.*,u.banned,u.plan_id,u.plan_name,u.plan_until,u.plan_sites,
-                                u.plan_cpanel,u.plan_storage_mb,u.telegram_id owner_tg
-                                FROM cpanel_projects pr JOIN users u ON u.id=pr.user_id
-                                WHERE pr.id=? AND pr.enabled=1""", (pid,)).fetchone()
-            if not proj or proj["banned"]:
-                return self.send_html(gate_html(c, "সাইট পাওয়া যায়নি / বন্ধ আছে।"), 404)
-            owner = {k: proj[k] for k in ("plan_id","plan_name","plan_until","plan_sites",
-                                          "plan_cpanel","plan_storage_mb")}
-            owner["telegram_id"] = proj["owner_tg"]
-            kind = proj["kind"] or "cpanel"
-            # All-coding hosting-e cPanel lage na, active plan-i jothesto.
-            allowed = cpanel_access(c, owner) if kind == "cpanel" else \
-                (str(owner["telegram_id"]) == str(ADMIN_TG_ID) or
-                 (setting(c, "site_hosting_on") == "1" and plan_info(c, owner)["active"]))
-            if not allowed:
-                return self.send_html(gate_html(c, "এই সাইটের plan-এর মেয়াদ শেষ / hosting বন্ধ আছে।"), 403)
-            if not self.rate_ok("site", 600): return self.send_html("429", 429)
-            want = clean_rel_path(fpath, allow_empty=True)
-            if want is None: return self.send_html(gate_html(c, "ভুল লিংক।"), 404)
-            candidates = [want] if want else ["index.html", "index.htm", "index.php"]
-            if want and "." not in want.rsplit("/", 1)[-1]:
-                candidates += [want + "/index.html", want + ".html"]
-            row = None
-            for cand in candidates:
-                row = c.execute("SELECT * FROM cpanel_files WHERE project_id=? AND path=? AND is_dir=0",
-                                (pid, cand)).fetchone()
-                if row: want = cand; break
-            if not row and not want:
-                # index na thakle: ekta file hole setai, na hole file list page.
-                allf = c.execute("SELECT path,size FROM cpanel_files WHERE project_id=? AND is_dir=0 ORDER BY path",
-                                 (pid,)).fetchall()
-                if len(allf) == 1:
-                    want = allf[0]["path"]
-                    row = c.execute("SELECT * FROM cpanel_files WHERE project_id=? AND path=? AND is_dir=0",
-                                    (pid, want)).fetchone()
-                elif allf:
-                    lis = "".join(f'<li><a href="{quote(r["path"])}">{esc(r["path"])}</a> '
-                                  f'<span style="color:#888">{fmt_bytes(r["size"])}</span></li>' for r in allf)
-                    c.close()
-                    return self.send_html("<!doctype html><meta charset=utf-8>"
-                        "<meta name=viewport content='width=device-width,initial-scale=1'>"
-                        f"<title>{esc(proj['name'])}</title><body style='font-family:sans-serif;margin:28px'>"
-                        f"<h2>{esc(proj['name'])}</h2><ul>{lis}</ul></body>")
-            if not row:
-                return self.send_html(gate_html(c, "ফাইল পাওয়া যায়নি: " + (want or "index.html")), 404)
-            if file_ext(want) in SERVER_CODE_EXT:
-                c.close()
-                return self.send_html(gate_html(c, "এটা server code (PHP/Python ইত্যাদি) — এই static hosting-এ run হবে না। "
-                                                   "HTML/CSS/JS সাইট চলবে, server code ফাইল হিসেবে থাকবে।"))
-            self._csp = ("sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads; "
-                         "default-src * data: blob: 'unsafe-inline' 'unsafe-eval'; frame-ancestors *")
-            if want.lower().endswith((".html", ".htm")):
-                c.execute("UPDATE cpanel_projects SET views=views+1 WHERE id=?", (pid,)); c.commit()
-                html = make_loader(c, f"h:{pid}:{want}")
-                c.close(); return self.send_html(html)
-            data = bytes(row["content"] or b"")
-            ctype = mimetypes.guess_type(want)[0] or "application/octet-stream"
-            if want.lower().endswith(".js"): ctype = "text/javascript"
-            elif want.lower().endswith(".css"): ctype = "text/css"
-            elif want.lower().endswith(".svg"): ctype = "image/svg+xml"
-            dl = want.rsplit("/", 1)[-1] if file_ext(want) in \
-                {"zip","rar","7z","tar","gz","doc","docx","xls","xlsx","ppt","pptx","odt","apk","bin"} else ""
-            c.close(); return self.send_bytes(data, ctype, cache=60, download_name=dl)
+            return self.serve_h(c, p, q)
         if p == "/logout": return self.redirect("/", "token=; Path=/; Max-Age=0; SameSite=Lax")
         if not u and (p in ("/", "/sites", "/create", "/site-hosting", "/html-hosting", "/appearance", "/deposit", "/deposit/auto-pay", "/deposit/manual-pay", "/profile", "/plan", "/refer", "/gift", "/admin", "/cpanel", "/cpanel/new", "/cpanel/my", "/bot", "/bot/new", "/bot/my")
                       or p.startswith(("/edit/", "/cpanel/", "/bot/", "/admin/")) or p.startswith("/deposit/verify/")):
@@ -2102,12 +2242,15 @@ class H(BaseHTTPRequestHandler):
                 nf = c.execute("SELECT COUNT(*) n,COALESCE(SUM(size),0) t FROM cpanel_files WHERE project_id=? AND is_dir=0",
                                (pr["id"],)).fetchone()
                 link = (PUBLIC_URL or "") + f"/h/{pr['id']}/"
+                m_link, a_link = php_links(c, pr['id'])
                 items += f"""<div class=card><div class=row><b>{esc(pr['name'])}</b>
                 <span class="badge {'on' if pr['enabled'] else 'off'}">{'ON' if pr['enabled'] else 'OFF'}</span>
                 <span class=badge style="background:#e0e7ff;color:#3730a3">All Coding</span>
                 <span class=small>{nf['n']} ফাইল · {fmt_bytes(nf['t'])} · {icon("eye",15)} {pr['views']}</span></div>
-                <div class=mono><a href=/h/{pr['id']}/ target=_blank>{esc(link)}</a></div>
-                <div class=row><button class=btn2 onclick="copyTxt('{esc(link)}')">{icon("copy",16)}Copy Link</button>
+                <div class=mono>Member: <a href=/h/{pr['id']}/ target=_blank>{esc(m_link or link)}</a></div>
+                {f'<div class=mono>Admin: <a href="{esc(a_link)}" target=_blank>{esc(a_link)}</a></div>' if a_link else ''}
+                <div class=row><button class=btn2 onclick="copyTxt('{esc(m_link or link)}')">{icon("copy",16)}Member Link Copy</button>
+                {f'<button class=btn2 onclick="copyTxt(\'{esc(a_link)}\')">{icon("copy",16)}Admin Link Copy</button>' if a_link else ''}
                 <a class="btn btng" href=/hosting/{pr['id']}/export.zip>{icon("archive",16)}ZIP Download</a>
                 <form class=inline method=post action=/hosting/{pr['id']}/toggle><button class=btns>{'OFF করো' if pr['enabled'] else 'ON করো'}</button></form>
                 <form class=inline method=post action=/hosting/{pr['id']}/delete onsubmit="return confirm('Site + sob file delete hobe?')"><button class=btnr>{icon("trash",16)}Delete</button></form></div></div>"""
@@ -2151,14 +2294,14 @@ class H(BaseHTTPRequestHandler):
                 if pi["sites"] and n >= pi["sites"]:
                     return self.redirect("/plan?err=" + quote(f"তোমার plan-এ {pi['sites']}টা সাইটের limit শেষ, বড় plan কিনো"))
             host_box = "" if (s or p != "/site-hosting") else f"""<div class=card hostbox><div class=sec><div class="ic i1">{icon("globe",18)}</div><h3>All Coding Hosting</h3></div>
-            <p class=small>খালি HTML না — ZIP বা HTML/CSS/JS/PHP/Python/ছবি সব coding ফাইল একসাথে hosting হবে।</p>
+            <p class=small>ZIP দিলেই automatic সব হয়ে যাবে — PHP সাইট run হবে, Member Panel + Admin Panel লিংক তৈরি হয়ে যাবে।</p>
             <label>সাইটের নাম</label><input class=hname placeholder="যেমন: My Website">
             <div class=upload onclick="this.parentNode.querySelector('.hfiles').click()"><b>{icon("archive",18)} ZIP / সব Coding ফাইল আপলোড</b><span class=hfname>ট্যাপ করে ZIP বা ফাইল সিলেক্ট করো (মোট সর্বোচ্চ 11 MB)</span></div>
             <input type=file class=hfiles multiple style="display:none"
               onchange="this.parentNode.querySelector('.hfname').textContent=[].slice.call(this.files).map(function(f){{return f.name;}}).join(', ')">
             <button class=bigbtn onclick="hostingCreate(this)">{icon("bolt",18)} Hosting করে লিংক তৈরি করুন</button>
             <div class="small hmsg" style="margin-top:8px"></div>
-            <p class=small>HTML/CSS/JS সাইট লিংকে চলবে। PHP/Python server code ফাইল হিসেবে থাকবে, run হবে না (static hosting)।</p></div>"""
+            <p class=small>ZIP দিলেই automatic hosting — PHP (index.php) সাইট run হবে, Member + Admin লিংক তৈরি হয়ে যাবে।</p></div>"""
             html_card = "" if p == "/site-hosting" else f"""<div class=card><h2>{'Edit' if s else 'এক পেজের HTML লিংক'}</h2>
             {'' if s else f"<p class=small>Plan: <b>{'সব খোলা' if is_admin(u) else esc(plan_info(c,u)['name'])}</b> · ব্যালেন্স: <b>{money(u['balance'])}</b></p>"}
             <form method=post action={'/edit/'+s['id'] if s else '/create'}>
@@ -2456,12 +2599,15 @@ class H(BaseHTTPRequestHandler):
             <button class=btnr>{icon("trash",15)}Delete</button></form></div>"""
         used = cpanel_used(c, u["id"]); limit = cpanel_storage_limit(c, u)
         link = (PUBLIC_URL or "") + f"/h/{pid}/"
+        m_link, a_link = php_links(c, pid)
         body = f"""<div class=card><div class=row><a class="btn btns" href=/cpanel>{icon("back",16)}cPanel</a>{back}
         <b style="font-size:17px">{esc(pr['name'])}</b>
         <span class="badge {'on' if pr['enabled'] else 'off'}">{'ON' if pr['enabled'] else 'OFF'}</span></div>
-        <div class=mono><a href=/h/{pid}/ target=_blank>{esc(link)}</a></div>
+        <div class=mono>Member Panel: <a href=/h/{pid}/ target=_blank>{esc(m_link or link)}</a></div>
+        {f'<div class=mono>Admin Panel: <a href="{esc(a_link)}" target=_blank>{esc(a_link)}</a></div>' if a_link else ''}
         <div class=small>Storage: {fmt_bytes(used)}{' / ' + fmt_bytes(limit) if limit else ' / Unlimited'} · ভিউ {pr['views']}</div>
-        <div class=row><button class=btn2 onclick="copyTxt('{esc(link)}')">{icon("copy",15)}Copy Link</button>
+        <div class=row><button class=btn2 onclick="copyTxt('{esc(m_link or link)}')">{icon("copy",15)}Member Link Copy</button>
+        {f'<button class=btn2 onclick="copyTxt(\'{esc(a_link)}\')">{icon("copy",15)}Admin Link Copy</button>' if a_link else ''}
         <a class="btn btng" href=/cpanel/{pid}/export.zip>{icon("archive",15)}ZIP Download</a></div>
         <div class=small style="margin-top:8px">{crumbs}</div></div>
         <div class=card><div class=sec><div class="ic i3">{icon("upload",18)}</div><h3>Upload — ফাইল / Folder / ZIP</h3></div>
@@ -2469,7 +2615,7 @@ class H(BaseHTTPRequestHandler):
         <label class="btn btn3" style="cursor:pointer">{icon("file",16)}ফাইল আপলোড<input type=file id=upFiles multiple style="display:none"></label>
         <label class="btn btn2" style="cursor:pointer">{icon("folder",16)}Folder আপলোড<input type=file id=upDir webkitdirectory style="display:none"></label>
         <label class="btn btng" style="cursor:pointer">{icon("archive",16)}ZIP আপলোড<input type=file id=upZip accept=".zip" style="display:none"></label></div>
-        <div id=upMsg class=small style="margin-top:8px">HTML/CSS/JS/PHP/Python/ছবি — সব coding ফাইল একসাথে আপলোড হবে। ZIP দিলে ভিতরের সব ফাইল বের হয়ে বসবে। এক ফাইল সর্বোচ্চ 10 MB।</div></div>
+        <div id=upMsg class=small style="margin-top:8px">HTML/CSS/JS/PHP/Python/ছবি — সব coding ফাইল একসাথে আপলোড হবে। ZIP দিলেই automatic extract + PHP run + Member/Admin লিংক তৈরি হবে। এক ফাইল সর্বোচ্চ 10 MB।</div></div>
         <div class=grid2>
         <div class=card><h3>{icon("file",17)} নতুন ফাইল</h3>
         <form method=post action=/cpanel/{pid}/new-file><input type=hidden name=dir value="{esc(cur)}">
@@ -2490,7 +2636,7 @@ class H(BaseHTTPRequestHandler):
             body:JSON.stringify({{path:path,dir:CUR,zip:!!isZip,data:data}})}});
           var j=await r.json().catch(function(){{return {{}}}});
           if(!r.ok||!j.ok)throw new Error(j.msg||('Upload hoy ni: '+path));
-          msg.textContent='হয়েছে: '+path+(j.files?' ('+j.files+'টা ফাইল)':'');
+          msg.textContent='হয়ে গেছে! '+(j.member_link?'Member: '+j.member_link+' ':'')+(j.admin_link?'Admin: '+j.admin_link:'');
         }}
         async function handle(input,mode){{
           var msg=document.getElementById('upMsg');var files=[].slice.call(input.files||[]);
@@ -2502,7 +2648,7 @@ class H(BaseHTTPRequestHandler):
               msg.textContent='Upload হচ্ছে ('+(i+1)+'/'+files.length+'): '+path;
               await sendOne(path,f,mode=='zip',msg);
             }}
-            msg.textContent='সব Upload হয়েছে।';setTimeout(function(){{location.reload();}},700);
+            msg.textContent+=' — লিংক উপরে তৈরি হয়েছে।';setTimeout(function(){{location.reload();}},2500);
           }}catch(e){{msg.textContent=e.message;msg.style.color='#be123c';}}
           input.value='';
         }}
@@ -3140,6 +3286,9 @@ class H(BaseHTTPRequestHandler):
     do_DELETE = do_PUT; do_PATCH = do_PUT
     def do_POST(self):
         p = urlparse(self.path).path; raw = self.raw_body(); c = db(); u = self.user()
+        if p == "/h" or p.startswith("/h/"):
+            if raw == b"__TOO_BIG__": return self.send_html("413 — file onek boro", 413)
+            return self.serve_h(c, p, {}, raw)
         _csrf_ctx.set(self.cookie_token())
         if raw == b"__TOO_BIG__": return self.send_html("413 — file onek boro", 413)
         if p not in ("/quickpay/callback", "/api/tg-login", "/api/site-load"):
@@ -3270,6 +3419,7 @@ class H(BaseHTTPRequestHandler):
                                     AND COALESCE(kind,'cpanel')='hosting'""", (pid_h, u["id"])).fetchone():
                         c.execute("DELETE FROM cpanel_files WHERE project_id=?", (pid_h,))
                         c.execute("DELETE FROM cpanel_projects WHERE id=?", (pid_h,))
+                        shutil.rmtree(php_site_dir(pid_h), ignore_errors=True)
                 c.commit(); c.close(); return self.redirect("/sites?msg=" + quote("হয়ে গেছে"))
             if not self.rate_ok("hosting", 30):
                 c.close(); return self.send_json({"ok": False, "msg": "একটু পরে আবার চেষ্টা করো"}, 429)
@@ -3343,9 +3493,11 @@ class H(BaseHTTPRequestHandler):
                              VALUES(?,?,?,?,?,0,?)""", (pid_h, u["id"], fp, data, len(data), now_h))
             notify_site_hosting(c, u, "All Coding Hosting", name_h,
                                 (PUBLIC_URL or "") + f"/h/{pid_h}/", len(items), total_h)
+            member_link, admin_link = php_links(c, pid_h)
             c.commit(); c.close()
             return self.send_json({"ok": True, "files": len(items),
-                                   "link": (PUBLIC_URL or "") + f"/h/{pid_h}/"})
+                                   "link": (PUBLIC_URL or "") + f"/h/{pid_h}/",
+                                   "member_link": member_link, "admin_link": admin_link})
         # ----- Bot Hosting POST -----
         if p == "/bot/create" or re.match(r"^/bot/[A-Za-z0-9]+/(upload|start|stop|restart|delete|toggle|env|save-file|delete-file)$", p):
             if maint:
@@ -3563,6 +3715,7 @@ class H(BaseHTTPRequestHandler):
             if act == "delete":
                 c.execute("DELETE FROM cpanel_files WHERE project_id=?", (pid,))
                 c.execute("DELETE FROM cpanel_projects WHERE id=?", (pid,))
+                shutil.rmtree(php_site_dir(pid), ignore_errors=True)
                 c.commit(); c.close(); return self.redirect("/cpanel?msg=" + quote("সাইট delete হয়েছে"))
             if act == "upload":
                 if not self.rate_ok("cpanelup", 120):
@@ -3575,7 +3728,7 @@ class H(BaseHTTPRequestHandler):
                 cur = clean_rel_path(payload.get("dir", ""), allow_empty=True)
                 if cur is None: c.close(); return self.send_json({"ok": False, "msg": "ভুল folder"}, 400)
                 now = int(time.time()); items = []
-                if payload.get("zip"):
+                if payload.get("zip") or str(payload.get("path", "")).lower().endswith(".zip"):
                     if len(data) > 12 * 1024 * 1024:
                         c.close(); return self.send_json({"ok": False, "msg": "ZIP 12 MB-এর বেশি হবে না"}, 413)
                     try: zf = zipfile.ZipFile(io.BytesIO(data))
@@ -3618,8 +3771,11 @@ class H(BaseHTTPRequestHandler):
                                  VALUES(?,?,?,?,?,0,?) ON CONFLICT(project_id,path) DO UPDATE SET
                                  content=excluded.content,size=excluded.size,is_dir=0,updated=excluded.updated""",
                               (pid, u["id"], path_, data_, len(data_), now))
+                m_link, a_link = php_links(c, pid)
                 c.commit(); c.close()
-                return self.send_json({"ok": True, "files": len(items)})
+                return self.send_json({"ok": True, "files": len(items),
+                                       "member_link": m_link, "admin_link": a_link,
+                                       "link": (PUBLIC_URL or "") + f"/h/{pid}/"})
             cur = clean_rel_path(f.get("dir", ""), allow_empty=True) or ""
             if act in ("new-file", "new-folder"):
                 nm = clean_rel_path(f.get("name", ""))
