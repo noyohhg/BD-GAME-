@@ -46,7 +46,7 @@ Hosting/cPanel/Bot Hosting/Gift OFF korle member-er ta bondho, Admin-er
 nijer sob khola thake ebong Admin ID theke plan kinle taka kate na.
 """
 import os, sqlite3, hashlib, hmac, secrets, base64, json, time, re, html as htmlmod, math, contextvars, mimetypes, io, zipfile
-import threading, urllib.request, urllib.error, subprocess, signal, shutil, sys
+import threading, gzip, urllib.request, urllib.error, subprocess, signal, shutil, sys
 try:
     import resource
 except Exception:
@@ -87,8 +87,24 @@ DEFAULTS = {
     "home_btn_refer": "1", "home_btn_sites": "1",
 }
 
+_db_init_done = False
+_db_init_lock = threading.Lock()
+_settings_cache = None
 def db():
-    c = sqlite3.connect(DB); c.row_factory = sqlite3.Row
+    global _db_init_done
+    c = sqlite3.connect(DB, timeout=10); c.row_factory = sqlite3.Row
+    c.execute("PRAGMA journal_mode=WAL"); c.execute("PRAGMA synchronous=NORMAL")
+    c.execute("PRAGMA busy_timeout=5000"); c.execute("PRAGMA cache_size=-8000")
+    if _db_init_done:
+        return c
+    with _db_init_lock:
+        if _db_init_done:
+            return c
+        _db_init(c)
+        _db_init_done = True
+    return c
+
+def _db_init(c):
     c.execute("CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,email TEXT UNIQUE,pass TEXT,created INT,banned INT DEFAULT 0)")
     c.execute("CREATE TABLE IF NOT EXISTS sites(id TEXT PRIMARY KEY,user_id INT,name TEXT,html TEXT,views INT DEFAULT 0,created INT,enabled INT DEFAULT 1)")
     c.execute("CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,user_id INT,created INT)")
@@ -184,15 +200,31 @@ def db():
                       (nm, pr, dy, sl, cp, st, bt, bl, now))
         c.execute("INSERT OR REPLACE INTO settings VALUES('plans_seeded','1')")
         c.commit()
+    for _ix in ("CREATE INDEX IF NOT EXISTS ix_sales_created ON plan_sales(created)",
+                "CREATE INDEX IF NOT EXISTS ix_dep_created ON deposits(created)",
+                "CREATE INDEX IF NOT EXISTS ix_ref_created ON refer_earnings(created)",
+                "CREATE INDEX IF NOT EXISTS ix_users_tg ON users(telegram_id)",
+                "CREATE INDEX IF NOT EXISTS ix_sites_user ON sites(user_id)",
+                "CREATE INDEX IF NOT EXISTS ix_cfiles_proj ON cpanel_files(project_id,path)",
+                "CREATE INDEX IF NOT EXISTS ix_bfiles_proj ON bot_files(project_id,path)"):
+        try: c.execute(_ix)
+        except Exception: pass
+    c.commit()
     try: os.chmod(DB, 0o600)  # member bot code jeno database porte na pare
     except Exception: pass
     return c
 
 def hashpw(p): return hashlib.sha256(("salt:" + p).encode()).hexdigest()
 def setting(c, k):
-    r = c.execute("SELECT v FROM settings WHERE k=?", (k,)).fetchone()
-    return r["v"] if r else DEFAULTS.get(k, "")
-def set_setting(c, k, v): c.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (k, str(v)))
+    global _settings_cache
+    if _settings_cache is None:
+        try: _settings_cache = {r["k"]: r["v"] for r in c.execute("SELECT k,v FROM settings")}
+        except Exception: _settings_cache = {}
+    return _settings_cache.get(k, DEFAULTS.get(k, ""))
+def set_setting(c, k, v):
+    global _settings_cache
+    c.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (k, str(v)))
+    if _settings_cache is not None: _settings_cache[k] = str(v)
 def money(v):
     v = float(v or 0); return f"৳{v:,.2f}".replace(".00", "")
 def esc(v): return htmlmod.escape(str(v if v is not None else ""), quote=True)
@@ -1830,7 +1862,26 @@ def php_run(c, pid, script_rel, method, query, headers, body, request_uri):
         hdrs.append(("Content-Type", "text/html; charset=utf-8"))
     return status, hdrs, payload
 
+def profit_stats(c):
+    # Dhaka din (UTC+6): ajker shuru
+    now = int(time.time()); day = (now + 6*3600) // 86400 * 86400 - 6*3600
+    q = lambda sql, a=(): float(c.execute(sql, a).fetchone()[0] or 0)
+    today_sale = q("SELECT COALESCE(SUM(price),0) FROM plan_sales WHERE created>=?", (day,))
+    today_n = int(c.execute("SELECT COUNT(*) FROM plan_sales WHERE created>=? AND price>0", (day,)).fetchone()[0])
+    today_ref = q("SELECT COALESCE(SUM(amount),0) FROM refer_earnings WHERE created>=?", (day,))
+    today_gift = q("SELECT COALESCE(SUM(amount),0) FROM gift_redemptions WHERE created>=?", (day,))
+    today_dep = q("SELECT COALESCE(SUM(amount),0) FROM deposits WHERE credited=1 AND created>=?", (day,))
+    life_sale = q("SELECT COALESCE(SUM(price),0) FROM plan_sales")
+    life_ref = q("SELECT COALESCE(SUM(amount),0) FROM refer_earnings")
+    life_gift = q("SELECT COALESCE(SUM(amount),0) FROM gift_redemptions")
+    return {"today_sale": today_sale, "today_n": today_n, "today_ref": today_ref,
+            "today_gift": today_gift, "today_dep": today_dep,
+            "today_profit": today_sale - today_ref - today_gift,
+            "life_sale": life_sale, "life_ref": life_ref, "life_gift": life_gift,
+            "life_profit": life_sale - life_ref - life_gift}
+
 class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     server_version = "Server"; sys_version = ""
     _csp = ("default-src 'self'; script-src 'self' 'unsafe-inline' https://telegram.org; "
             "style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; "
@@ -1858,9 +1909,14 @@ class H(BaseHTTPRequestHandler):
         for part in self.headers.get("Cookie", "").split(";"):
             if part.strip().startswith("token="): return part.strip()[6:]
         return ""
+    def _gz(self, b):
+        if len(b) > 800 and "gzip" in self.headers.get("Accept-Encoding", ""):
+            return gzip.compress(b, 6), True
+        return b, False
     def send_html(self, html, code=200):
-        b = html.encode(); self.send_response(code)
+        b, gz = self._gz(html.encode()); self.send_response(code)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        if gz: self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(b)))
         self.send_header("X-Content-Type-Options", "nosniff"); self.end_headers(); self.wfile.write(b)
     def send_bytes(self, b, ctype, cache=86400, download_name=""):
@@ -3213,6 +3269,7 @@ class H(BaseHTTPRequestHandler):
             (SELECT COUNT(*) FROM plan_sales) psalen""").fetchone()
         active_plan = c.execute("SELECT COUNT(*) n FROM users WHERE plan_id IS NOT NULL AND (plan_until=0 OR plan_until>?)",
                                 (int(time.time()),)).fetchone()["n"]
+        pf = profit_stats(c)
         return f"""<h2>Dashboard</h2><div class=grid>
         <div class=stat><div class="ic i6">{icon("users",18)}</div><b>{st['users']}</b><span>Users</span></div>
         <div class=stat><div class="ic i2">{icon("globe",18)}</div><b>{st['sites']}</b><span>Sites</span></div>
@@ -3225,6 +3282,15 @@ class H(BaseHTTPRequestHandler):
         <div class=stat><div class="ic i3">{icon("wallet",18)}</div><b>{money(st['bal'])}</b><span>Member balance</span></div>
         <div class=stat><div class="ic i4">{icon("clock",18)}</div><b>{st['pend']}</b><span>Pending deposit</span></div>
         <div class=stat><div class="ic i6">{icon("layers",18)}</div><b>{c.execute("SELECT COUNT(*) n FROM plans WHERE enabled=1").fetchone()['n']}</b><span>চালু Plan</span></div></div>
+        <div class=grid>
+        <div class=stat><div class="ic i3">{icon("banknote",18)}</div><b>{money(pf['today_profit'])}</b><span>আজকের Profit</span></div>
+        <div class=stat><div class="ic i1">{icon("crown",18)}</div><b>{money(pf['life_profit'])}</b><span>Lifetime Profit</span></div>
+        <div class=stat><div class="ic i5">{icon("wallet",18)}</div><b>{money(pf['today_dep'])}</b><span>আজকের Deposit</span></div></div>
+        <div class=card><h3>আজকের হিসাব</h3>
+        <p class=small>আজকে plan বিক্রি: <b>{money(pf['today_sale'])}</b> ({pf['today_n']}টা order) · Refer খরচ: <b>{money(pf['today_ref'])}</b> · Gift ব্যালেন্স: <b>{money(pf['today_gift'])}</b><br>
+        আজকের Profit = plan বিক্রি − refer − gift = <b>{money(pf['today_profit'])}</b><br>
+        Lifetime: plan বিক্রি <b>{money(pf['life_sale'])}</b> − refer <b>{money(pf['life_ref'])}</b> − gift <b>{money(pf['life_gift'])}</b> = <b>{money(pf['life_profit'])}</b> profit<br>
+        Discount/কম দামে plan বিক্রি হলে আসল যত টাকা কেটেছে সেটাই হিসাবে ধরা হয়। Admin নিজের plan-এ টাকা কাটে না, profit-এও আসে না।</p></div>
         <div class=card><h3>Quick Control</h3><form method=post action=/admin/quick>
         <div class=switch><label>Auto Deposit (QuickPay)</label><input type=checkbox name=auto_on {'checked' if setting(c,'auto_on')=='1' else ''}></div>
         <div class=switch><label>Manual Deposit</label><input type=checkbox name=manual_on {'checked' if setting(c,'manual_on')=='1' else ''}></div>
