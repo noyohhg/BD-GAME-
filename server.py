@@ -2019,6 +2019,52 @@ def mysql_provision_site(pid, root):
                 if pr.returncode == 0: break
             except Exception as e:
                 print("mysql import fail:", e)
+        # .sql nai: PHP coding-er bhitore CREATE TABLE thakle segulo chaliye
+        # table baniye dao (install/upgrade file-er INSERT default shoho).
+        out = _mysql_root(f"SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='{dbname}';")
+        try: tables = int((out or "0").strip().splitlines()[0])
+        except Exception: tables = -1
+        if tables == 0:
+            creates, inserts = [], []
+            for dp, dns, fns in os.walk(root):
+                dns[:] = [d for d in dns if d not in (".sessions", "uploads", "vendor", "node_modules")]
+                for fn in fns:
+                    if not fn.lower().endswith(".php"): continue
+                    fp = os.path.join(dp, fn)
+                    try:
+                        if os.path.getsize(fp) > 1024 * 1024: continue
+                        code = open(fp, errors="ignore").read()
+                    except Exception:
+                        continue
+                    for m in re.finditer(r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?`?[A-Za-z0-9_]+`?\s*\(.*?\)\s*(?:ENGINE\s*=\s*\w+[^;\"']*)?;",
+                                         code, re.I | re.S):
+                        stmt = m.group(0)
+                        if "$" not in stmt and len(stmt) < 20000:
+                            stmt = re.sub(r"CREATE\s+TABLE\s+(?!IF\s+NOT\s+EXISTS)",
+                                          "CREATE TABLE IF NOT EXISTS ", stmt, flags=re.I)
+                            creates.append(stmt)
+                    if any(k in fn.lower() for k in ("install", "setup", "upgrade", "schema", "migrate", "seed")):
+                        for m in re.finditer(r"INSERT\s+(?:IGNORE\s+)?INTO\s+`?[A-Za-z0-9_]+`?\s*(?:\([^)]*\))?\s*VALUES\s*\(.*?\)\s*;",
+                                             code, re.I | re.S):
+                            stmt = m.group(0)
+                            if "$" not in stmt and len(stmt) < 20000:
+                                inserts.append(re.sub(r"INSERT\s+(?!IGNORE)", "INSERT IGNORE ",
+                                                      stmt, flags=re.I))
+            seen = set(); uniq_creates = []
+            for stmt in creates:
+                key = re.search(r"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+`?([A-Za-z0-9_]+)", stmt, re.I)
+                name = key.group(1).lower() if key else stmt[:60]
+                if name not in seen:
+                    seen.add(name); uniq_creates.append(stmt)
+            done = 0
+            for stmt in uniq_creates[:200]:
+                if _mysql_root(f"USE `{dbname}`;\n{stmt}") is not None: done += 1
+            for stmt in inserts[:200]:
+                _mysql_root(f"USE `{dbname}`;\n{stmt}")
+            if done: print("mysql create-table from php", pid, done)
+            out = _mysql_root(f"SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='{dbname}';")
+            try: tables = int((out or "0").strip().splitlines()[0])
+            except Exception: tables = -1
     _mysql_provisioned[pid] = cache_key
     print("mysql provisioned", pid, dbname, "tables", tables)
     return "ok" if tables > 0 else "ok-empty-db"
