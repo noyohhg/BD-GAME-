@@ -1998,7 +1998,7 @@ def mysql_provision_site(pid, root):
     out = _mysql_root(f"SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='{dbname}';")
     try: tables = int((out or "0").strip().splitlines()[0])
     except Exception: tables = -1
-    if tables == 0:
+    if True:
         sql_files = []
         for dp, dns, fns in os.walk(root):
             dns[:] = [d for d in dns if d not in (".sessions", "uploads", "vendor")]
@@ -2007,16 +2007,25 @@ def mysql_provision_site(pid, root):
                     sql_files.append(os.path.join(dp, fn))
         sql_files.sort(key=lambda p: (0 if any(k in os.path.basename(p).lower()
                         for k in ("database", "db", "install", "backup")) else 1, len(p)))
+        marker_path = os.path.join(root, ".deployx_sql_imported.json")
+        try: imported = json.load(open(marker_path))
+        except Exception: imported = []
         for sf in sql_files[:3]:
             try:
                 if os.path.getsize(sf) > 30 * 1024 * 1024: continue
+                sf_hash = hashlib.sha256(open(sf, "rb").read()).hexdigest()
+                if sf_hash in imported: continue
                 with open(sf, "rb") as fh:
                     pr = subprocess.run([mysql_client(), f"--socket={MYSQL_SOCKET}",
                                          f"-u{user}", f"-p{pw}", dbname],
                                         stdin=fh, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, timeout=60)
                 print("mysql import", pid, os.path.basename(sf), pr.returncode)
-                if pr.returncode == 0: break
+                if pr.returncode == 0:
+                    imported.append(sf_hash)
+                    try: json.dump(imported, open(marker_path, "w"))
+                    except Exception: pass
+                    break
             except Exception as e:
                 print("mysql import fail:", e)
         # .sql nai: PHP coding-er bhitore CREATE TABLE thakle segulo chaliye
@@ -2065,6 +2074,94 @@ def mysql_provision_site(pid, root):
             out = _mysql_root(f"SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='{dbname}';")
             try: tables = int((out or "0").strip().splitlines()[0])
             except Exception: tables = -1
+            if tables == 0:
+                # Coding-e table bananor SQL-o nai (.sql upload hoyni):
+                # query theke table/column name bujhe generic schema baniye dao,
+                # jate site ontoto khule; asol data thakle .sql import-ei asbe.
+                tbl_cols = {}
+                def add_col(t, col):
+                    t, col = t.lower(), col.lower()
+                    if t in ("select", "where", "dual", "information_schema") or \
+                       col in ("id", "select", "from", "where", "and", "or", "order", "limit"):
+                        return
+                    if re.fullmatch(r"[a-z0-9_]{1,64}", t) and re.fullmatch(r"[a-z0-9_]{1,64}", col):
+                        tbl_cols.setdefault(t, set()).add(col)
+                for dp, dns, fns in os.walk(root):
+                    dns[:] = [d for d in dns if d not in (".sessions", "uploads", "vendor", "node_modules")]
+                    for fn in fns:
+                        if not fn.lower().endswith(".php"): continue
+                        fp = os.path.join(dp, fn)
+                        try:
+                            if os.path.getsize(fp) > 1024 * 1024: continue
+                            code = open(fp, errors="ignore").read()
+                        except Exception:
+                            continue
+                        for m in re.finditer(r"(?:FROM|JOIN|INTO|UPDATE)\s+`?([A-Za-z0-9_]+)`?", code, re.I):
+                            tbl_cols.setdefault(m.group(1).lower(), set())
+                        for m in re.finditer(r"INSERT\s+(?:IGNORE\s+)?INTO\s+`?([A-Za-z0-9_]+)`?\s*\(([^)]*)\)", code, re.I):
+                            for col in m.group(2).split(","):
+                                add_col(m.group(1), col.strip().strip("`"))
+                        for m in re.finditer(r"UPDATE\s+`?([A-Za-z0-9_]+)`?\s+SET\s+(.+?)(?:WHERE|;|[\"'])", code, re.I | re.S):
+                            for col in re.findall(r"`?([A-Za-z0-9_]+)`?\s*=", m.group(2)):
+                                add_col(m.group(1), col)
+                        for m in re.finditer(r"SELECT\s+(.+?)\s+FROM\s+`?([A-Za-z0-9_]+)`?", code, re.I | re.S):
+                            cols_part = m.group(1)
+                            if "*" not in cols_part and "(" not in cols_part:
+                                for col in cols_part.split(","):
+                                    col = col.strip().split(".")[-1].strip().strip("`").split()[0] if col.strip() else ""
+                                    add_col(m.group(2), col)
+                tbl_cols = {t: cols for t, cols in tbl_cols.items()
+                            if re.fullmatch(r"[a-z0-9_]{1,64}", t) and
+                            t not in ("select", "where", "dual")}
+                made = 0
+                for t, cols in list(tbl_cols.items())[:80]:
+                    col_defs = ["`id` INT AUTO_INCREMENT PRIMARY KEY"]
+                    for col in sorted(cols)[:120]:
+                        if col == "id": continue
+                        if col.endswith(("_id", "_count", "_views")) or col in (
+                                "views", "status", "is_admin", "is_active", "active",
+                                "enabled", "banned", "verified", "level", "points"):
+                            col_defs.append(f"`{col}` INT DEFAULT 0")
+                        elif any(k in col for k in ("amount", "balance", "price", "money",
+                                                    "bonus", "commission", "rate", "fee")):
+                            col_defs.append(f"`{col}` DECIMAL(14,2) DEFAULT 0")
+                        elif any(k in col for k in ("description", "message", "content",
+                                                    "notice", "details", "body", "text")):
+                            col_defs.append(f"`{col}` TEXT")
+                        elif any(k in col for k in ("created", "updated", "date", "time")):
+                            col_defs.append(f"`{col}` VARCHAR(64) DEFAULT ''")
+                        else:
+                            col_defs.append(f"`{col}` VARCHAR(255) DEFAULT ''")
+                    if _mysql_root(f"USE `{dbname}`;\nCREATE TABLE IF NOT EXISTS `{t}` "
+                                   f"({', '.join(col_defs)}) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;") is not None:
+                        made += 1
+                if made:
+                    print("mysql auto-schema", pid, made, "tables")
+                    # settings jatiyo table-e ekta default row, na hole site_name
+                    # faka peye onek app die kore.
+                    for t in ("settings", "site_settings", "config", "general_settings", "options"):
+                        if t in tbl_cols:
+                            cols = tbl_cols[t]
+                            vals = {}
+                            for col in cols:
+                                if col in ("site_name", "title", "name", "site_title"):
+                                    vals[col] = "My Site"
+                                elif col in ("admin_user", "admin_username", "username"):
+                                    vals[col] = "admin"
+                                elif col in ("admin_pass", "admin_password", "password"):
+                                    vals[col] = hashlib.md5(b"admin123").hexdigest()
+                                elif col in ("currency",):
+                                    vals[col] = "BDT"
+                                elif col in ("maintenance", "maintenance_mode"):
+                                    vals[col] = "0"
+                            if vals:
+                                col_sql = ",".join(f"`{k}`" for k in vals)
+                                val_sql = ",".join("'" + v.replace("'", "\\'") + "'" for v in vals.values())
+                                _mysql_root(f"USE `{dbname}`;\nINSERT IGNORE INTO `{t}` (id,{col_sql}) "
+                                            f"VALUES (1,{val_sql});")
+                    out = _mysql_root(f"SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='{dbname}';")
+                    try: tables = int((out or "0").strip().splitlines()[0])
+                    except Exception: tables = -1
     _mysql_provisioned[pid] = cache_key
     print("mysql provisioned", pid, dbname, "tables", tables)
     return "ok" if tables > 0 else "ok-empty-db"
