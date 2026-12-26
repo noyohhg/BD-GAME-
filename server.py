@@ -1926,7 +1926,12 @@ def _parse_db_creds(root):
     cand.sort(key=prio)
     host = user = pw = dbname = ""
     varmap = {"host": "host", "db_host": "host", "dbhost": "host", "hostname": "host",
-              "server": "host", "db_server": "host",
+              "server": "host", "db_server": "host", "servername": "host",
+              "mysql_host": "host", "database_host": "host", "host_name": "host",
+              "mysql_user": "user", "database_user": "user",
+              "mysql_pass": "pw", "mysql_password": "pw", "database_pass": "pw",
+              "database_password": "pw", "mysql_db": "dbname",
+              "database_name": "dbname", "mysql_database": "dbname",
               "user": "user", "db_user": "user", "dbuser": "user", "username": "user",
               "db_username": "user",
               "pass": "pw", "password": "pw", "db_pass": "pw", "dbpass": "pw",
@@ -1967,18 +1972,18 @@ def _parse_db_creds(root):
     return None
 def mysql_provision_site(pid, root):
     creds = _parse_db_creds(root)
-    if not creds: return
+    if not creds: return "no-creds"
     host = (creds.get("host") or "localhost").strip().lower()
     if host not in ("localhost", "127.0.0.1", "::1", ""):
-        return  # remote database: app nijei connect korbe
+        return "remote"  # remote database: app nijei connect korbe
     user, dbname, pw = creds["user"].strip(), creds["dbname"].strip(), creds.get("pw", "")
     if not re.fullmatch(r"[A-Za-z0-9_]{1,64}", user or "") or \
        not re.fullmatch(r"[A-Za-z0-9_]{1,64}", dbname or ""):
-        return
+        return "bad-names"
     cache_key = hashlib.sha256(f"{user}|{dbname}|{pw}".encode()).hexdigest()
     if _mysql_provisioned.get(pid) == cache_key and _mysql_ping():
-        return
-    if not mysql_ensure(): return
+        return "ok"
+    if not mysql_ensure(): return "mysql-down"
     pw_sql = pw.replace("\\", "\\\\").replace("'", "\\'")
     sql = (f"CREATE DATABASE IF NOT EXISTS `{dbname}` CHARACTER SET utf8mb4;\n"
            f"CREATE USER IF NOT EXISTS '{user}'@'localhost' IDENTIFIED BY '{pw_sql}';\n"
@@ -1988,7 +1993,7 @@ def mysql_provision_site(pid, root):
            f"GRANT ALL PRIVILEGES ON `{dbname}`.* TO '{user}'@'localhost';\n"
            f"GRANT ALL PRIVILEGES ON `{dbname}`.* TO '{user}'@'127.0.0.1';\n"
            "FLUSH PRIVILEGES;\n")
-    if _mysql_root(sql) is None: return
+    if _mysql_root(sql) is None: return "sql-fail"
     # .sql dump thakle ar database faka thakle import
     out = _mysql_root(f"SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='{dbname}';")
     try: tables = int((out or "0").strip().splitlines()[0])
@@ -2015,7 +2020,8 @@ def mysql_provision_site(pid, root):
             except Exception as e:
                 print("mysql import fail:", e)
     _mysql_provisioned[pid] = cache_key
-    print("mysql provisioned", pid, dbname)
+    print("mysql provisioned", pid, dbname, "tables", tables)
+    return "ok" if tables > 0 else "ok-empty-db"
 
 _server_addr_cache = [""]
 def server_addr():
@@ -2035,7 +2041,8 @@ def php_run(c, pid, script_rel, method, query, headers, body, request_uri,
         lock = _php_locks.setdefault(pid, threading.Lock())
     with lock:
         root = php_materialize(c, pid)
-        try: mysql_provision_site(pid, root)
+        db_status = ""
+        try: db_status = mysql_provision_site(pid, root) or ""
         except Exception as e: print("mysql provision error:", e)
         script = os.path.join(root, script_rel)
         https = PUBLIC_URL.startswith("https://")
@@ -2107,18 +2114,34 @@ def php_run(c, pid, script_rel, method, query, headers, body, request_uri,
     # jate site owner bujhte pare (DB nai / extension nai / coding vul).
     if not payload.strip() and status == 200 and method == "GET":
         fatal = ""
+        warn_lines = []
         for line in php_stderr.splitlines():
-            if re.search(r"(Fatal error|Parse error|Uncaught)", line):
-                fatal = line.strip(); break
+            if re.search(r"(Fatal error|Parse error|Uncaught)", line) and not fatal:
+                fatal = line.strip()
+            elif re.search(r"(Warning|Deprecated|Notice)", line) and len(warn_lines) < 3:
+                warn_lines.append(line.strip())
         entry_like = os.path.basename(script_rel).lower() in (
             "index.php", "login.php", "register.php", "dashboard.php",
             "home.php", "main.php", "app.php")
         if fatal or entry_like:
             detail = ""
-            if fatal:
-                safe = re.sub(r"/data/php_sites/[^/\s]+/", "", fatal)
+            for raw_line in ([fatal] if fatal else []) + warn_lines:
+                safe = re.sub(r"/data/php_sites/[^/\s]+/", "", raw_line)
                 safe = re.sub(r"Stack trace:.*", "", safe).strip()
-                detail = f"<p style='word-break:break-word;color:#b91c1c'><b>{htmlmod.escape(safe[:400])}</b></p>"
+                if safe:
+                    detail += (f"<p style='word-break:break-word;color:#b91c1c'>"
+                               f"<b>{htmlmod.escape(safe[:400])}</b></p>")
+            db_hint = {
+                "no-creds": "তোমার coding-এ database config খুঁজে পাওয়া যায়নি — config ফাইলে DB host/user/password/name ঠিকমতো আছে কিনা দেখো।",
+                "remote": "তোমার coding অন্য server-এর database ব্যবহার করছে — ওই database server চালু/allow আছে কিনা দেখো।",
+                "ok-empty-db": "Database তৈরি হয়েছে কিন্তু ভিতরে কোনো table নেই — coding-এর সাথে .sql ফাইলটা upload করো, অথবা install page থাকলে সেটা খোলো।",
+                "ok": "Database connect হওয়ার কথা — তবু coding থেমে গেছে, config/settings check করো।",
+                "mysql-down": "Database server চালু হয়নি — একটু পরে আবার চেষ্টা করো।",
+                "sql-fail": "Database তৈরি করা যায়নি — config-এর DB user/name check করো।",
+                "bad-names": "Config-এর DB user/name-এ অদ্ভুত অক্ষর আছে — শুধু ইংরেজি অক্ষর, সংখ্যা আর _ ব্যবহার করো।",
+            }.get(db_status, "")
+            if db_hint:
+                detail += f"<p style='color:#5b6b8c;line-height:1.6'>{htmlmod.escape(db_hint)}</p>"
             page_html = ("<!doctype html><html lang=bn><head><meta charset=utf-8>"
                 "<meta name=viewport content='width=device-width,initial-scale=1'>"
                 "<title>Site Error</title></head>"
