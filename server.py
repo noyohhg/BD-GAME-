@@ -1757,15 +1757,54 @@ def php_binary():
     return ""
 def php_site_dir(pid):
     return os.path.join(DATA, "php_sites", re.sub(r"[^A-Za-z0-9]", "", pid))
-def php_links(c, pid):
-    """index.php thakle member link, admin page thakle admin link-o."""
-    row = c.execute("SELECT content FROM cpanel_files WHERE project_id=? AND path='index.php' AND is_dir=0",
-                    (pid,)).fetchone()
-    if not row: return "", ""
+def site_links(c, pid):
+    """Jekono coding-ei automatic Member + Admin link (copyable).
+
+    Member: /h/<id>/ (index na thakleo entry file serve_h khuje nebe).
+    Admin: coding-e admin file/route thakle setai, na thakle /h/<id>/admin
+    (serve_h sekhane admin entry page dekhabe, pore admin.php/html upload
+    korle eki link-e setai khulbe)."""
     base = (PUBLIC_URL or "") + f"/h/{pid}/"
-    code = bytes(row["content"] or b"").decode(errors="ignore")
-    admin = base + "index.php?p=admin" if ("p=admin" in code or "'admin'" in code or '"admin"' in code) else ""
-    return base, admin
+    paths = [r["path"] for r in c.execute(
+        "SELECT path FROM cpanel_files WHERE project_id=? AND is_dir=0", (pid,))]
+    low = {p.lower(): p for p in paths}
+    # 1) Admin file thakle setai admin link (root age, tarpor nested)
+    admin_names = ("admin.php", "admin.html", "admin.htm", "admin/index.php",
+                   "admin/index.html", "admin/index.htm", "admin-panel.php",
+                   "admin-panel.html", "adminpanel.php", "adminpanel.html",
+                   "admin-login.php", "admin-login.html", "panel.php",
+                   "panel.html", "dashboard.php", "dashboard.html",
+                   "backend.php", "backend.html")
+    for name in admin_names:
+        if name in low:
+            return base, base + quote(low[name])
+    for name in admin_names:
+        for p in paths:
+            if p.lower().endswith("/" + name):
+                return base, base + quote(p)
+    # 2) Entry coding-e admin route thakle setai (?p=admin / #/admin jatiyo)
+    for entry in ("index.php", "index.html", "index.htm", "app.php",
+                  "app.html", "main.php", "main.html"):
+        if entry not in low: continue
+        row = c.execute("SELECT content FROM cpanel_files WHERE project_id=? AND path=? AND is_dir=0",
+                        (pid, low[entry])).fetchone()
+        if not row: continue
+        code = bytes(row["content"] or b"").decode(errors="ignore")[:200000]
+        m = re.search(r"[?&](p|page|view|route|tab|action)=admin\b", code, re.I)
+        if m:
+            return base, base + quote(low[entry]) + f"?{m.group(1)}=admin"
+        if re.search(r"(?:href|location(?:\.href)?|hash)\s*=\s*[\"'][^\"']*#/admin\b", code, re.I) or \
+           re.search(r"[\"']#/admin[\"']", code):
+            return base, base + "#/admin"
+        if entry.endswith(".php") and re.search(
+                r"\$_(?:GET|REQUEST)\s*\[\s*[\"'](p|page|view|route|tab|action)[\"']\s*\][^;\n]{0,80}[\"']admin[\"']",
+                code, re.I):
+            m2 = re.search(r"\$_(?:GET|REQUEST)\s*\[\s*[\"'](p|page|view|route|tab|action)[\"']", code, re.I)
+            return base, base + quote(low[entry]) + f"?{m2.group(1)}=admin"
+    # 3) Coding-e admin nai: tobu automatic admin link
+    return base, base + "admin"
+def php_links(c, pid):
+    return site_links(c, pid)
 def php_materialize(c, pid):
     root = php_site_dir(pid)
     os.makedirs(root, exist_ok=True)
@@ -2018,6 +2057,21 @@ class H(BaseHTTPRequestHandler):
                             (pid, cand)).fetchone()
             if row: want = cand; break
         if not row and not want:
+            # index nai: jekono coding-er entry file nije khuje member link chalabe
+            for cand in ("main.php", "main.html", "home.php", "home.html",
+                         "app.php", "app.html", "page.php", "page.html",
+                         "default.php", "default.html"):
+                row = c.execute("SELECT * FROM cpanel_files WHERE project_id=? AND lower(path)=? AND is_dir=0",
+                                (pid, cand)).fetchone()
+                if row: want = row["path"]; break
+            if not row:
+                row = c.execute("""SELECT * FROM cpanel_files WHERE project_id=? AND is_dir=0
+                                   AND path NOT LIKE '%/%'
+                                   AND (lower(path) LIKE '%.php' OR lower(path) LIKE '%.html'
+                                        OR lower(path) LIKE '%.htm')
+                                   ORDER BY path LIMIT 1""", (pid,)).fetchone()
+                if row: want = row["path"]
+        if not row and not want:
             allf = c.execute("SELECT path,size FROM cpanel_files WHERE project_id=? AND is_dir=0 ORDER BY path",
                              (pid,)).fetchall()
             if len(allf) == 1:
@@ -2032,6 +2086,28 @@ class H(BaseHTTPRequestHandler):
                     "<meta name=viewport content='width=device-width,initial-scale=1'>"
                     f"<title>{esc(proj['name'])}</title><body style='font-family:sans-serif;margin:28px'>"
                     f"<h2>{esc(proj['name'])}</h2><ul>{lis}</ul></body>")
+        if not row and want.lower() in ("admin", "admin-panel", "adminpanel", "panel", "dashboard"):
+            # Coding-e admin page nai: automatic admin link-e ei entry page khulbe.
+            # Pore admin.php / admin.html / admin/index upload korle eki link-e setai cholbe.
+            m_link, a_link = site_links(c, pid)
+            c.execute("UPDATE cpanel_projects SET views=views+1 WHERE id=?", (pid,)); c.commit(); c.close()
+            return self.send_html("<!doctype html><html lang=bn><head><meta charset=utf-8>"
+                "<meta name=viewport content='width=device-width,initial-scale=1'>"
+                f"<title>Admin Panel — {esc(proj['name'])}</title>"
+                "<style>body{font-family:system-ui,sans-serif;margin:0;background:#f4f7ff;color:#12244d;"
+                "display:grid;place-items:center;min-height:100vh;padding:18px;box-sizing:border-box}"
+                ".card{background:#fff;border:1px solid #e3ebff;border-radius:20px;padding:26px;max-width:460px;"
+                "width:100%;box-shadow:0 8px 28px rgba(20,50,120,.1);text-align:center}"
+                "h1{font-size:22px;margin:8px 0}p{color:#5b6b8c;line-height:1.6}"
+                "a{display:block;margin:10px 0;padding:13px;border-radius:14px;background:#155eef;color:#fff;"
+                "text-decoration:none;font-weight:700}.mono{word-break:break-all;font-size:13px;color:#5b6b8c}</style></head><body>"
+                f"<div class=card><h1>Admin Panel</h1><p><b>{esc(proj['name'])}</b></p>"
+                "<p>তোমার coding-এ আলাদা admin page পাওয়া যায়নি, তাই এই Admin লিংকটা automatic তৈরি হয়েছে। "
+                "cPanel File Manager-এ <b>admin.php</b> / <b>admin.html</b> / <b>admin/index.php</b> আপলোড করলেই "
+                "এই একই Admin লিংকে তোমার admin panel খুলবে।</p>"
+                f"<a href=\"/h/{pid}/\">Member Panel খোলো</a>"
+                f"<div class=mono>Member: {esc(m_link)}<br>Admin: {esc(a_link)}</div>"
+                "</div></body></html>")
         if not row:
             # PHP app upload kora file (uploads/...) materialized folder theke
             root = php_site_dir(pid); fp = os.path.join(root, want)
@@ -2304,9 +2380,9 @@ class H(BaseHTTPRequestHandler):
                 <span class=badge style="background:#e0e7ff;color:#3730a3">All Coding</span>
                 <span class=small>{nf['n']} ফাইল · {fmt_bytes(nf['t'])} · {icon("eye",15)} {pr['views']}</span></div>
                 <div class=mono>Member: <a href=/h/{pr['id']}/ target=_blank>{esc(m_link or link)}</a></div>
-                {f'<div class=mono>Admin: <a href="{esc(a_link)}" target=_blank>{esc(a_link)}</a></div>' if a_link else ''}
+                <div class=mono>Admin: <a href="{esc(a_link)}" target=_blank>{esc(a_link)}</a></div>
                 <div class=row><button class=btn2 onclick="copyTxt('{esc(m_link or link)}')">{icon("copy",16)}Member Link Copy</button>
-                {f'<button class=btn2 onclick="copyTxt(\'{esc(a_link)}\')">{icon("copy",16)}Admin Link Copy</button>' if a_link else ''}
+                <button class=btn2 onclick="copyTxt('{esc(a_link)}')">{icon("copy",16)}Admin Link Copy</button>
                 <a class="btn btng" href=/hosting/{pr['id']}/export.zip>{icon("archive",16)}ZIP Download</a>
                 <form class=inline method=post action=/hosting/{pr['id']}/toggle><button class=btns>{'OFF করো' if pr['enabled'] else 'ON করো'}</button></form>
                 <form class=inline method=post action=/hosting/{pr['id']}/delete onsubmit="return confirm('Site + sob file delete hobe?')"><button class=btnr>{icon("trash",16)}Delete</button></form></div></div>"""
@@ -2350,14 +2426,14 @@ class H(BaseHTTPRequestHandler):
                 if pi["sites"] and n >= pi["sites"]:
                     return self.redirect("/plan?err=" + quote(f"তোমার plan-এ {pi['sites']}টা সাইটের limit শেষ, বড় plan কিনো"))
             host_box = "" if (s or p != "/site-hosting") else f"""<div class=card hostbox><div class=sec><div class="ic i1">{icon("globe",18)}</div><h3>All Coding Hosting</h3></div>
-            <p class=small>ZIP দিলেই automatic সব হয়ে যাবে — PHP সাইট run হবে, Member Panel + Admin Panel লিংক তৈরি হয়ে যাবে।</p>
+            <p class=small>যেকোনো coding দিলেই automatic সব হয়ে যাবে — সাইট run হবে, Member Panel + Admin Panel দুই লিংক তৈরি হয়ে যাবে।</p>
             <label>সাইটের নাম</label><input class=hname placeholder="যেমন: My Website">
             <div class=upload onclick="this.parentNode.querySelector('.hfiles').click()"><b>{icon("archive",18)} ZIP / সব Coding ফাইল আপলোড</b><span class=hfname>ট্যাপ করে ZIP বা ফাইল সিলেক্ট করো (মোট সর্বোচ্চ 11 MB)</span></div>
             <input type=file class=hfiles multiple style="display:none"
               onchange="this.parentNode.querySelector('.hfname').textContent=[].slice.call(this.files).map(function(f){{return f.name;}}).join(', ')">
             <button class=bigbtn onclick="hostingCreate(this)">{icon("bolt",18)} Hosting করে লিংক তৈরি করুন</button>
             <div class="small hmsg" style="margin-top:8px"></div>
-            <p class=small>ZIP দিলেই automatic hosting — PHP (index.php) সাইট run হবে, Member + Admin লিংক তৈরি হয়ে যাবে।</p></div>"""
+            <p class=small>যেকোনো coding-এ automatic hosting — Member + Admin দুই লিংক তৈরি হয়ে যাবে, দুটোই copy করা যাবে।</p></div>"""
             html_card = "" if p == "/site-hosting" else f"""<div class=card><h2>{'Edit' if s else 'এক পেজের HTML লিংক'}</h2>
             {'' if s else f"<p class=small>Plan: <b>{'সব খোলা' if is_admin(u) else esc(plan_info(c,u)['name'])}</b> · ব্যালেন্স: <b>{money(u['balance'])}</b></p>"}
             <form method=post action={'/edit/'+s['id'] if s else '/create'}>
@@ -2570,13 +2646,16 @@ class H(BaseHTTPRequestHandler):
             nf = c.execute("SELECT COUNT(*) n,COALESCE(SUM(size),0) t FROM cpanel_files WHERE project_id=? AND is_dir=0",
                            (pr["id"],)).fetchone()
             link = (PUBLIC_URL or "") + f"/h/{pr['id']}/"
+            m_link, a_link = site_links(c, pr['id'])
             rows += f"""<div class=card><div class=row><div class="ic i3" style="width:38px;height:38px;border-radius:12px;display:grid;place-items:center;color:#fff">{icon("server",19)}</div>
             <div style="flex:1;min-width:140px"><b>{esc(pr['name'])}</b>
             <span class="badge {'on' if pr['enabled'] else 'off'}">{'ON' if pr['enabled'] else 'OFF'}</span>
             <div class=small>{nf['n']}টা ফাইল · {fmt_bytes(nf['t'])} · {icon("eye",14)} {pr['views']}</div></div></div>
-            <div class=mono><a href=/h/{pr['id']}/ target=_blank>{esc(link)}</a></div>
+            <div class=mono>Member: <a href=/h/{pr['id']}/ target=_blank>{esc(m_link or link)}</a></div>
+            <div class=mono>Admin: <a href="{esc(a_link)}" target=_blank>{esc(a_link)}</a></div>
             <div class=row><a class="btn btn3" href=/cpanel/{pr['id']}>{icon("folder",16)}File Manager</a>
-            <button class=btn2 onclick="copyTxt('{esc(link)}')">{icon("copy",16)}Copy Link</button>
+            <button class=btn2 onclick="copyTxt('{esc(m_link or link)}')">{icon("copy",16)}Member Link Copy</button>
+            <button class=btn2 onclick="copyTxt('{esc(a_link)}')">{icon("copy",16)}Admin Link Copy</button>
             <a class="btn btng" href=/h/{pr['id']}/ target=_blank>{icon("eye",16)}সাইট খোলো</a>
             <form class=inline method=post action=/cpanel/{pr['id']}/toggle><button class=btns>{'OFF করো' if pr['enabled'] else 'ON করো'}</button></form>
             <form class=inline method=post action=/cpanel/{pr['id']}/delete onsubmit="return confirm('Site + sob file delete hobe?')"><button class=btnr>{icon("trash",16)}Delete</button></form></div></div>"""
@@ -2660,10 +2739,10 @@ class H(BaseHTTPRequestHandler):
         <b style="font-size:17px">{esc(pr['name'])}</b>
         <span class="badge {'on' if pr['enabled'] else 'off'}">{'ON' if pr['enabled'] else 'OFF'}</span></div>
         <div class=mono>Member Panel: <a href=/h/{pid}/ target=_blank>{esc(m_link or link)}</a></div>
-        {f'<div class=mono>Admin Panel: <a href="{esc(a_link)}" target=_blank>{esc(a_link)}</a></div>' if a_link else ''}
+        <div class=mono>Admin Panel: <a href="{esc(a_link)}" target=_blank>{esc(a_link)}</a></div>
         <div class=small>Storage: {fmt_bytes(used)}{' / ' + fmt_bytes(limit) if limit else ' / Unlimited'} · ভিউ {pr['views']}</div>
         <div class=row><button class=btn2 onclick="copyTxt('{esc(m_link or link)}')">{icon("copy",15)}Member Link Copy</button>
-        {f'<button class=btn2 onclick="copyTxt(\'{esc(a_link)}\')">{icon("copy",15)}Admin Link Copy</button>' if a_link else ''}
+        <button class=btn2 onclick="copyTxt('{esc(a_link)}')">{icon("copy",15)}Admin Link Copy</button>
         <a class="btn btng" href=/cpanel/{pid}/export.zip>{icon("archive",15)}ZIP Download</a></div>
         <div class=small style="margin-top:8px">{crumbs}</div></div>
         <div class=card><div class=sec><div class="ic i3">{icon("upload",18)}</div><h3>Upload — ফাইল / Folder / ZIP</h3></div>
@@ -2671,7 +2750,7 @@ class H(BaseHTTPRequestHandler):
         <label class="btn btn3" style="cursor:pointer">{icon("file",16)}ফাইল আপলোড<input type=file id=upFiles multiple style="display:none"></label>
         <label class="btn btn2" style="cursor:pointer">{icon("folder",16)}Folder আপলোড<input type=file id=upDir webkitdirectory style="display:none"></label>
         <label class="btn btng" style="cursor:pointer">{icon("archive",16)}ZIP আপলোড<input type=file id=upZip accept=".zip" style="display:none"></label></div>
-        <div id=upMsg class=small style="margin-top:8px">HTML/CSS/JS/PHP/Python/ছবি — সব coding ফাইল একসাথে আপলোড হবে। ZIP দিলেই automatic extract + PHP run + Member/Admin লিংক তৈরি হবে। এক ফাইল সর্বোচ্চ 10 MB।</div></div>
+        <div id=upMsg class=small style="margin-top:8px">HTML/CSS/JS/PHP/Python/ছবি — সব coding ফাইল একসাথে আপলোড হবে। যেকোনো coding (ZIP/ফাইল/folder) দিলেই automatic extract/run + Member + Admin দুই লিংক তৈরি হবে। এক ফাইল সর্বোচ্চ 10 MB।</div></div>
         <div class=grid2>
         <div class=card><h3>{icon("file",17)} নতুন ফাইল</h3>
         <form method=post action=/cpanel/{pid}/new-file><input type=hidden name=dir value="{esc(cur)}">
