@@ -1841,6 +1841,182 @@ def php_materialize(c, pid):
                 try: os.chown(os.path.join(dp, fn), 65534, 65534)
                 except Exception: pass
     return root
+# ---------- MySQL (MariaDB): PHP app-er database automatic ----------
+# Onek PHP app (earning/panel script) config.php-te localhost MySQL dhore ney;
+# database na thakle die() kore blank white page dey. Tai server-e MariaDB
+# chole, site-er config theke db/user/pass pore automatic database+user
+# toiri hoy, .sql dump thakle import-o hoy. Data volume-e thake.
+MYSQL_SOCKET = "/tmp/deployx-mysql.sock"
+_mysql_lock = threading.Lock()
+_mysql_proc = [None]
+_mysql_provisioned = {}
+def _which_any(names):
+    for n in names:
+        b = shutil.which(n)
+        if b: return b
+    return ""
+def mysql_client():
+    return _which_any(("mariadb", "mysql"))
+def _mysql_ping():
+    admin = _which_any(("mariadb-admin", "mysqladmin"))
+    if not admin: return False
+    try:
+        pr = subprocess.run([admin, f"--socket={MYSQL_SOCKET}", "-uroot", "ping"],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
+        return pr.returncode == 0
+    except Exception:
+        return False
+def mysql_ensure():
+    server_bin = _which_any(("mariadbd", "mysqld"))
+    if not server_bin or not mysql_client(): return False
+    with _mysql_lock:
+        if _mysql_ping(): return True
+        datadir = os.path.join(DATA, "mysql")
+        os.makedirs(datadir, exist_ok=True)
+        if not os.path.isdir(os.path.join(datadir, "mysql")):
+            install = _which_any(("mariadb-install-db", "mysql_install_db"))
+            if not install: return False
+            try:
+                subprocess.run([install, f"--datadir={datadir}", "--user=root",
+                                "--auth-root-authentication-method=socket",
+                                "--skip-test-db"],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+            except Exception as e:
+                print("mysql install-db fail:", e); return False
+        try:
+            _mysql_proc[0] = subprocess.Popen(
+                [server_bin, "--user=root", f"--datadir={datadir}",
+                 f"--socket={MYSQL_SOCKET}", "--pid-file=/tmp/deployx-mysql.pid",
+                 "--bind-address=127.0.0.1", "--port=3306", "--skip-name-resolve",
+                 "--innodb-buffer-pool-size=64M", "--max-connections=60",
+                 "--log-error=/tmp/deployx-mysql.log"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception as e:
+            print("mysql start fail:", e); return False
+        for _ in range(60):
+            if _mysql_ping(): return True
+            time.sleep(0.5)
+        print("mysql start timeout")
+        return False
+def _mysql_root(sql, timeout=30):
+    client = mysql_client()
+    if not client: return None
+    try:
+        pr = subprocess.run([client, f"--socket={MYSQL_SOCKET}", "-uroot", "-N", "-B"],
+                            input=sql.encode(), stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, timeout=timeout)
+        if pr.returncode != 0:
+            print("mysql sql fail:", pr.stderr.decode(errors="ignore")[:300])
+            return None
+        return pr.stdout.decode(errors="ignore")
+    except Exception as e:
+        print("mysql sql error:", e); return None
+def _parse_db_creds(root):
+    """Site-er PHP config theke db host/user/pass/name ber koro (literal hole)."""
+    cand = []
+    for dp, dns, fns in os.walk(root):
+        dns[:] = [d for d in dns if d not in (".sessions", "uploads", "vendor", "node_modules")]
+        for fn in fns:
+            if fn.lower().endswith(".php"):
+                cand.append(os.path.join(dp, fn))
+    def prio(p):
+        b = os.path.basename(p).lower()
+        return (0 if any(k in b for k in ("config", "db", "connection", "database", "settings", "env")) else 1,
+                len(p))
+    cand.sort(key=prio)
+    host = user = pw = dbname = ""
+    varmap = {"host": "host", "db_host": "host", "dbhost": "host", "hostname": "host",
+              "server": "host", "db_server": "host",
+              "user": "user", "db_user": "user", "dbuser": "user", "username": "user",
+              "db_username": "user",
+              "pass": "pw", "password": "pw", "db_pass": "pw", "dbpass": "pw",
+              "db_password": "pw", "passwd": "pw",
+              "db": "dbname", "dbname": "dbname", "db_name": "dbname",
+              "database": "dbname", "db_database": "dbname"}
+    found = {}
+    for path in cand[:250]:
+        try:
+            if os.path.getsize(path) > 512 * 1024: continue
+            code = open(path, errors="ignore").read()
+        except Exception:
+            continue
+        if "mysqli" not in code and "PDO" not in code and "DB_" not in code and \
+           "db_" not in code.lower() and "database" not in code.lower():
+            continue
+        m = re.search(r"(?:mysqli_connect|new\s+mysqli)\s*\(\s*[\"']([^\"']*)[\"']\s*,\s*[\"']([^\"']*)[\"']"
+                      r"\s*,\s*[\"']([^\"']*)[\"']\s*(?:,\s*[\"']([^\"']*)[\"'])?", code)
+        if m and m.group(2):
+            return {"host": m.group(1), "user": m.group(2), "pw": m.group(3),
+                    "dbname": m.group(4) or ""}
+        m = re.search(r"mysql:host=([^;\"']+)(?:;[^\"']*)?;dbname=([^;\"']+)(?:;[^\"']*)?[\"']\s*,\s*[\"']([^\"']*)[\"']"
+                      r"\s*,\s*[\"']([^\"']*)[\"']", code)
+        if m:
+            return {"host": m.group(1), "dbname": m.group(2), "user": m.group(3), "pw": m.group(4)}
+        for name, val in re.findall(r"define\s*\(\s*[\"'](DB_[A-Z_]+)[\"']\s*,\s*[\"']([^\"']*)[\"']", code):
+            key = varmap.get(name.lower())
+            if key and key not in found: found[key] = val
+        for name, val in re.findall(r"\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*[\"']([^\"']*)[\"']\s*;", code):
+            key = varmap.get(name.lower())
+            if key and key not in found and val: found[key] = val
+        if found.get("user") and found.get("dbname"):
+            return {"host": found.get("host", "localhost"), "user": found["user"],
+                    "pw": found.get("pw", ""), "dbname": found["dbname"]}
+    if found.get("user") and found.get("dbname"):
+        return {"host": found.get("host", "localhost"), "user": found["user"],
+                "pw": found.get("pw", ""), "dbname": found["dbname"]}
+    return None
+def mysql_provision_site(pid, root):
+    creds = _parse_db_creds(root)
+    if not creds: return
+    host = (creds.get("host") or "localhost").strip().lower()
+    if host not in ("localhost", "127.0.0.1", "::1", ""):
+        return  # remote database: app nijei connect korbe
+    user, dbname, pw = creds["user"].strip(), creds["dbname"].strip(), creds.get("pw", "")
+    if not re.fullmatch(r"[A-Za-z0-9_]{1,64}", user or "") or \
+       not re.fullmatch(r"[A-Za-z0-9_]{1,64}", dbname or ""):
+        return
+    cache_key = hashlib.sha256(f"{user}|{dbname}|{pw}".encode()).hexdigest()
+    if _mysql_provisioned.get(pid) == cache_key and _mysql_ping():
+        return
+    if not mysql_ensure(): return
+    pw_sql = pw.replace("\\", "\\\\").replace("'", "\\'")
+    sql = (f"CREATE DATABASE IF NOT EXISTS `{dbname}` CHARACTER SET utf8mb4;\n"
+           f"CREATE USER IF NOT EXISTS '{user}'@'localhost' IDENTIFIED BY '{pw_sql}';\n"
+           f"CREATE USER IF NOT EXISTS '{user}'@'127.0.0.1' IDENTIFIED BY '{pw_sql}';\n"
+           f"ALTER USER '{user}'@'localhost' IDENTIFIED BY '{pw_sql}';\n"
+           f"ALTER USER '{user}'@'127.0.0.1' IDENTIFIED BY '{pw_sql}';\n"
+           f"GRANT ALL PRIVILEGES ON `{dbname}`.* TO '{user}'@'localhost';\n"
+           f"GRANT ALL PRIVILEGES ON `{dbname}`.* TO '{user}'@'127.0.0.1';\n"
+           "FLUSH PRIVILEGES;\n")
+    if _mysql_root(sql) is None: return
+    # .sql dump thakle ar database faka thakle import
+    out = _mysql_root(f"SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='{dbname}';")
+    try: tables = int((out or "0").strip().splitlines()[0])
+    except Exception: tables = -1
+    if tables == 0:
+        sql_files = []
+        for dp, dns, fns in os.walk(root):
+            dns[:] = [d for d in dns if d not in (".sessions", "uploads", "vendor")]
+            for fn in fns:
+                if fn.lower().endswith(".sql"):
+                    sql_files.append(os.path.join(dp, fn))
+        sql_files.sort(key=lambda p: (0 if any(k in os.path.basename(p).lower()
+                        for k in ("database", "db", "install", "backup")) else 1, len(p)))
+        for sf in sql_files[:3]:
+            try:
+                if os.path.getsize(sf) > 30 * 1024 * 1024: continue
+                with open(sf, "rb") as fh:
+                    pr = subprocess.run([mysql_client(), f"--socket={MYSQL_SOCKET}",
+                                         f"-u{user}", f"-p{pw}", dbname],
+                                        stdin=fh, stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE, timeout=60)
+                print("mysql import", pid, os.path.basename(sf), pr.returncode)
+                if pr.returncode == 0: break
+            except Exception as e:
+                print("mysql import fail:", e)
+    _mysql_provisioned[pid] = cache_key
+    print("mysql provisioned", pid, dbname)
+
 _server_addr_cache = [""]
 def server_addr():
     if _server_addr_cache[0]: return _server_addr_cache[0]
@@ -1859,6 +2035,8 @@ def php_run(c, pid, script_rel, method, query, headers, body, request_uri,
         lock = _php_locks.setdefault(pid, threading.Lock())
     with lock:
         root = php_materialize(c, pid)
+        try: mysql_provision_site(pid, root)
+        except Exception as e: print("mysql provision error:", e)
         script = os.path.join(root, script_rel)
         https = PUBLIC_URL.startswith("https://")
         server_name = urlparse(PUBLIC_URL).netloc or host or "localhost"
@@ -1894,6 +2072,8 @@ def php_run(c, pid, script_rel, method, query, headers, body, request_uri,
                "-d", "display_errors=0", "-d", "log_errors=1", "-d", "expose_php=0",
                "-d", f"session.save_path={root}/.sessions",
                "-d", f"session.cookie_path=/h/{pid}/",
+               "-d", f"mysqli.default_socket={MYSQL_SOCKET}",
+               "-d", f"pdo_mysql.default_socket={MYSQL_SOCKET}",
                "-d", "upload_max_filesize=10M", "-d", "post_max_size=12M",
                "-d", "memory_limit=128M", "-d", "max_execution_time=25"]
         if "cgi" not in os.path.basename(binary): cmd.append(script)
@@ -2250,7 +2430,8 @@ class H(BaseHTTPRequestHandler):
                 bots_running = sum(1 for e in _bot_procs.values() if e["proc"].poll() is None)
             return self.send_json({"ok": True, "service": "html-hosting", "db_on_volume": DATA == "/data",
                                    "bot_configured": bool(BOT_TOKEN), "public_url": bool(PUBLIC_URL),
-                                   "bots_running": bots_running, "php": bool(php_binary())})
+                                   "bots_running": bots_running, "php": bool(php_binary()),
+                                   "mysql": bool(_which_any(("mariadbd", "mysqld")))})
         if p.startswith("/s/"):
             sid = p[3:].strip("/")
             r = c.execute("""SELECT s.*,u.telegram_id owner_tg FROM sites s JOIN users u ON u.id=s.user_id
@@ -4616,5 +4797,6 @@ if __name__ == "__main__":
     c = db(); migrate_legacy_admin(c); c.close()
     threading.Thread(target=bot_loop, daemon=True).start()
     threading.Thread(target=bot_monitor, daemon=True).start()
+    threading.Thread(target=lambda: mysql_ensure(), daemon=True).start()
     print(f"HTML Hosting on {PORT}, data {DATA}, bot {'on' if BOT_TOKEN else 'off'}")
     ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
