@@ -586,7 +586,7 @@ CSS = """
 body{margin:0;background:#f4f7ff;color:#12244d;min-height:100vh}
 .wrap{max-width:560px;margin:auto;padding:14px 14px 96px}
 .top{display:flex;align-items:center;gap:11px;background:#fff;border:1px solid #e3ebff;border-radius:22px;padding:13px 15px;margin-bottom:13px;box-shadow:0 4px 18px rgba(20,50,120,.07)}
-.avatar{width:52px;height:52px;overflow:hidden}.avatar img{width:100%;height:100%;object-fit:cover;display:block}.welc{font-size:13px;color:#155eef;font-weight:600;line-height:1.3}.avatar{width:52px;height:52px;border-radius:15px;background:linear-gradient(135deg,#e2136e,#f5a623);color:#fff;display:grid;place-items:center;font-weight:700;font-size:21px;flex:none;box-shadow:0 6px 14px rgba(226,19,110,.3)}
+.avatar{width:52px;height:52px;overflow:hidden;position:relative}.avatar img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block}.welc{font-size:13px;color:#155eef;font-weight:600;line-height:1.3}.avatar{width:52px;height:52px;border-radius:15px;background:linear-gradient(135deg,#e2136e,#f5a623);color:#fff;display:grid;place-items:center;font-weight:700;font-size:21px;flex:none;box-shadow:0 6px 14px rgba(226,19,110,.3)}
 .logo{width:48px;height:48px;border-radius:15px;background:linear-gradient(135deg,#155eef,#7c3aed);color:#fff;display:grid;place-items:center;flex:none;box-shadow:0 6px 14px rgba(21,94,239,.3)}
 h1{font-size:18px;margin:0;line-height:1.25}h2{font-size:18px;margin:8px 0}h3{margin:6px 0;font-size:16px}
 .sub{font-size:12.5px;color:#68779c}
@@ -669,14 +669,22 @@ label{font-size:13.5px;font-weight:600;color:#33456e}.switch{display:flex;justif
 form.inline{display:inline}
 """
 
-def avatar_html(u, size=None):
-    """Telegram profile pic thakle pic, na thakle name-er prothom okkhor."""
-    style = f' style="width:{size}px;height:{size}px;font-size:{int(size*0.42)}px"' if size else ""
+_avatar_cache = {}
+def avatar_src(u):
+    """ID logo: Telegram photo_url, na thakle bot diye ana /avatar/<id> proxy."""
     try: photo = u["photo_url"] if u else ""
     except Exception: photo = ""
-    if photo and str(photo).startswith("https://"):
-        return f'<div class=avatar{style}><img src="{esc(photo)}" alt="" referrerpolicy=no-referrer></div>'
-    return f'<div class=avatar{style}>{esc(((u["name"] if u else "") or "M")[:1].upper())}</div>'
+    if photo and str(photo).startswith("https://"): return photo
+    try: tg = str(u["telegram_id"] or "") if u else ""
+    except Exception: tg = ""
+    return f"/avatar/{tg}" if tg.isdigit() else ""
+def avatar_html(u, size=None):
+    """Telegram profile pic (ID logo) dekhabe, na parle name-er prothom okkhor."""
+    style = f' style="width:{size}px;height:{size}px;font-size:{int(size*0.42)}px"' if size else ""
+    letter = esc(((u["name"] if u else "") or "M")[:1].upper())
+    src = avatar_src(u)
+    img = f'<img src="{esc(src)}" alt="" referrerpolicy=no-referrer onerror="this.remove()">' if src else ""
+    return f'<div class=avatar{style}>{letter}{img}</div>'
 
 
 THEME_COLORS = {
@@ -938,8 +946,8 @@ CPANEL_CSS = ADMIN_CSS + """
 .pfeat{display:flex;gap:8px;align-items:center;font-size:14px;margin:6px 0;color:#33456e}.pfeat svg{color:#00a86b;flex:none}
 .grid2{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin:11px 0}
 .sec{display:flex;align-items:center;gap:10px;margin:4px 0 8px}.sec .ic{width:36px;height:36px;border-radius:11px;display:grid;place-items:center;color:#fff}
-.cavatar{width:42px;height:42px;border-radius:13px;overflow:hidden;background:linear-gradient(135deg,#00c853,#047857);color:#fff;display:grid;place-items:center;font-weight:700;font-size:18px;flex:none}
-.cavatar img{width:100%;height:100%;object-fit:cover;display:block}
+.cavatar{width:42px;height:42px;border-radius:13px;overflow:hidden;position:relative;background:linear-gradient(135deg,#00c853,#047857);color:#fff;display:grid;place-items:center;font-weight:700;font-size:18px;flex:none}
+.cavatar img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block}
 @media(max-width:430px){.grid2{grid-template-columns:1fr}}
 """
 
@@ -968,12 +976,9 @@ def cpanel_page(c, u, title, body, tab="home", msg="", err="", pid=""):
     """cPanel সম্পূর্ণ আলাদা page: সাদা design, side menu, নিচে Home+Menu, Admin menu নেই।
     File Manager-ও এই আলাদা page-এর ভিতরেই চলবে।"""
     name = esc(setting(c, "site_name"))
-    try: photo = u["photo_url"] if u else ""
-    except Exception: photo = ""
-    if photo and str(photo).startswith("https://"):
-        av = f'<div class=cavatar><img src="{esc(photo)}" alt="" referrerpolicy=no-referrer></div>'
-    else:
-        av = f'<div class=cavatar>{esc(((u["name"] if u else "") or "C")[:1].upper())}</div>'
+    _src = avatar_src(u)
+    _img = f'<img src="{esc(_src)}" alt="" referrerpolicy=no-referrer onerror="this.remove()">' if _src else ""
+    av = f'<div class=cavatar>{esc(((u["name"] if u else "") or "C")[:1].upper())}{_img}</div>'
     def link(href, ic, cls, text, key):
         return f'<a class="{"act" if tab==key else ""}" href="{href}"><i class={cls}>{icon(ic,17)}</i>{text}</a>'
     menu = '<div class=agroup>CPANEL</div>'
@@ -1042,12 +1047,9 @@ def bot_page(c, u, title, body, tab="home", msg="", err="", pid=""):
     """Bot Hosting সম্পূর্ণ আলাদা page: mini app-এর মধ্যে নতুন page, সাদা design,
     side menu, নিচে Home+Menu, Admin menu নেই।"""
     name = esc(setting(c, "site_name"))
-    try: photo = u["photo_url"] if u else ""
-    except Exception: photo = ""
-    if photo and str(photo).startswith("https://"):
-        av = f'<div class=cavatar style="background:linear-gradient(135deg,#f43f8e,#c2185b)"><img src="{esc(photo)}" alt="" referrerpolicy=no-referrer></div>'
-    else:
-        av = f'<div class=cavatar style="background:linear-gradient(135deg,#f43f8e,#c2185b)">{esc(((u["name"] if u else "") or "B")[:1].upper())}</div>'
+    _src = avatar_src(u)
+    _img = f'<img src="{esc(_src)}" alt="" referrerpolicy=no-referrer onerror="this.remove()">' if _src else ""
+    av = f'<div class=cavatar style="background:linear-gradient(135deg,#f43f8e,#c2185b)">{esc(((u["name"] if u else "") or "B")[:1].upper())}{_img}</div>'
     def link(href, ic, cls, text, key):
         return f'<a class="{"act" if tab==key else ""}" href="{href}"><i class={cls}>{icon(ic,17)}</i>{text}</a>'
     menu = '<div class=agroup>BOT HOSTING</div>'
@@ -1924,7 +1926,7 @@ class H(BaseHTTPRequestHandler):
     server_version = "Server"; sys_version = ""
     _csp = ("default-src 'self'; script-src 'self' 'unsafe-inline' https://telegram.org; "
             "style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; "
-            "img-src 'self' data:; connect-src 'self'; frame-ancestors 'self' https://web.telegram.org "
+            "img-src 'self' data: blob: https:; connect-src 'self'; frame-ancestors 'self' https://web.telegram.org "
             f"https://telegram.org https://*.telegram.org; base-uri 'self'; form-action 'self' {QUICKPAY_URL}")
     def log_message(self, *a): pass
     def end_headers(self):
@@ -2162,6 +2164,31 @@ class H(BaseHTTPRequestHandler):
             try:
                 data = base64.b64decode(open(fp).read())
                 return self.send_bytes(data, "image/png" if p.endswith(".png") else "image/jpeg")
+            except Exception:
+                return self.send_html("404", 404)
+        if p.startswith("/avatar/"):
+            # ID logo proxy: photo_url na thakle bot diye profile pic ene dekhabe
+            # (bot token kokhonoi browser-e jabe na, server theke pic stream hobe)
+            if not u: return self.send_html("403", 403)
+            tg_id = p.split("/")[2] if len(p.split("/")) > 2 else ""
+            if not tg_id.isdigit() or not BOT_TOKEN: return self.send_html("404", 404)
+            hit = _avatar_cache.get(tg_id)
+            if hit and time.time() - hit[0] < 3600:
+                return self.send_bytes(hit[1], "image/jpeg", cache=3600)
+            if not self.rate_ok("avatar", 60): return self.send_html("429", 429)
+            try:
+                r = tg_api("getUserProfilePhotos", {"user_id": int(tg_id), "limit": 1})
+                photos = ((r.get("result") or {}).get("photos") or [])
+                fid = photos[0][-1]["file_id"] if photos and photos[0] else ""
+                r2 = tg_api("getFile", {"file_id": fid}) if fid else {}
+                fpath = ((r2.get("result") or {}).get("file_path") or "")
+                if not fpath: return self.send_html("404", 404)
+                with urllib.request.urlopen(
+                        f"https://api.telegram.org/file/bot{BOT_TOKEN}/{fpath}", timeout=15) as resp:
+                    data = resp.read(2 * 1024 * 1024)
+                if not data: return self.send_html("404", 404)
+                _avatar_cache[tg_id] = (time.time(), data)
+                return self.send_bytes(data, "image/jpeg", cache=3600)
             except Exception:
                 return self.send_html("404", 404)
         if p == "/health":
