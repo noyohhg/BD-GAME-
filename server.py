@@ -1841,7 +1841,18 @@ def php_materialize(c, pid):
                 try: os.chown(os.path.join(dp, fn), 65534, 65534)
                 except Exception: pass
     return root
-def php_run(c, pid, script_rel, method, query, headers, body, request_uri):
+_server_addr_cache = [""]
+def server_addr():
+    if _server_addr_cache[0]: return _server_addr_cache[0]
+    host = urlparse(PUBLIC_URL).hostname or ""
+    try:
+        import socket
+        _server_addr_cache[0] = socket.gethostbyname(host) if host else "127.0.0.1"
+    except Exception:
+        _server_addr_cache[0] = "127.0.0.1"
+    return _server_addr_cache[0]
+def php_run(c, pid, script_rel, method, query, headers, body, request_uri,
+            client_ip="", host=""):
     binary = php_binary()
     if not binary: return 503, [("Content-Type", "text/html; charset=utf-8")], "PHP server ekhono ready na, ektu pore try koro।".encode()
     with _php_locks_guard:
@@ -1849,18 +1860,28 @@ def php_run(c, pid, script_rel, method, query, headers, body, request_uri):
     with lock:
         root = php_materialize(c, pid)
         script = os.path.join(root, script_rel)
+        https = PUBLIC_URL.startswith("https://")
+        server_name = urlparse(PUBLIC_URL).netloc or host or "localhost"
+        # cPanel/Apache-r moto purno $_SERVER: HTTP_HOST / SERVER_ADDR na thakle
+        # onek PHP app domain/license check-e atke blank white page dey (die()).
         env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": root, "TMPDIR": "/tmp",
                "REQUEST_METHOD": method, "SCRIPT_FILENAME": script,
                "SCRIPT_NAME": f"/h/{pid}/{script_rel}", "PHP_SELF": f"/h/{pid}/{script_rel}",
                "REQUEST_URI": request_uri, "QUERY_STRING": query,
-               "DOCUMENT_ROOT": root, "SERVER_NAME": urlparse(PUBLIC_URL).netloc or "localhost",
-               "SERVER_PROTOCOL": "HTTP/1.1", "GATEWAY_INTERFACE": "CGI/1.1",
-               "REDIRECT_STATUS": "200", "HTTPS": "on" if PUBLIC_URL.startswith("https://") else ""}
+               "DOCUMENT_ROOT": root, "SERVER_NAME": server_name,
+               "HTTP_HOST": host or server_name,
+               "SERVER_ADDR": server_addr(), "SERVER_PORT": "443" if https else "80",
+               "REMOTE_ADDR": client_ip or "127.0.0.1", "REMOTE_PORT": "0",
+               "SERVER_SOFTWARE": "Apache", "SERVER_PROTOCOL": "HTTP/1.1",
+               "REQUEST_SCHEME": "https" if https else "http",
+               "DOCUMENT_URI": f"/h/{pid}/{script_rel}", "PATH_INFO": "",
+               "GATEWAY_INTERFACE": "CGI/1.1",
+               "REDIRECT_STATUS": "200", "HTTPS": "on" if https else ""}
         for k, v in headers.items():
             key = k.upper().replace("-", "_")
             if key == "CONTENT_TYPE": env["CONTENT_TYPE"] = v
             elif key == "CONTENT_LENGTH": env["CONTENT_LENGTH"] = v
-            elif key not in ("HOST",): env["HTTP_" + key] = v
+            else: env["HTTP_" + key] = v
         env.setdefault("CONTENT_LENGTH", str(len(body or b"")))
         def drop():
             if os.geteuid() == 0:
@@ -1881,6 +1902,7 @@ def php_run(c, pid, script_rel, method, query, headers, body, request_uri):
                                 stderr=subprocess.PIPE, cwd=os.path.dirname(script) or root,
                                 env=env, timeout=35, preexec_fn=drop)
             out = pr.stdout or b""
+            php_stderr = (pr.stderr or b"").decode(errors="ignore")
         except subprocess.TimeoutExpired:
             return 504, [("Content-Type", "text/html; charset=utf-8")], "PHP site timeout — abar try koro।".encode()
         except Exception:
@@ -1901,6 +1923,37 @@ def php_run(c, pid, script_rel, method, query, headers, body, request_uri):
             hdrs.append((k, v))
     if not any(k.lower() == "content-type" for k, _ in hdrs):
         hdrs.append(("Content-Type", "text/html; charset=utf-8"))
+    # Blank white page na: PHP fatal/parse error hole karon shoho page dekhabe,
+    # jate site owner bujhte pare (DB nai / extension nai / coding vul).
+    if not payload.strip() and status == 200 and method == "GET":
+        fatal = ""
+        for line in php_stderr.splitlines():
+            if re.search(r"(Fatal error|Parse error|Uncaught)", line):
+                fatal = line.strip(); break
+        entry_like = os.path.basename(script_rel).lower() in (
+            "index.php", "login.php", "register.php", "dashboard.php",
+            "home.php", "main.php", "app.php")
+        if fatal or entry_like:
+            detail = ""
+            if fatal:
+                safe = re.sub(r"/data/php_sites/[^/\s]+/", "", fatal)
+                safe = re.sub(r"Stack trace:.*", "", safe).strip()
+                detail = f"<p style='word-break:break-word;color:#b91c1c'><b>{htmlmod.escape(safe[:400])}</b></p>"
+            page_html = ("<!doctype html><html lang=bn><head><meta charset=utf-8>"
+                "<meta name=viewport content='width=device-width,initial-scale=1'>"
+                "<title>Site Error</title></head>"
+                "<body style='font-family:system-ui,sans-serif;margin:0;background:#f4f7ff;color:#12244d;"
+                "display:grid;place-items:center;min-height:100vh;padding:18px;box-sizing:border-box'>"
+                "<div style='background:#fff;border:1px solid #e3ebff;border-radius:20px;padding:26px;"
+                "max-width:520px;width:100%;box-shadow:0 8px 28px rgba(20,50,120,.1)'>"
+                "<h1 style='font-size:21px;margin:0 0 10px'>সাইট চালু হয়নি</h1>"
+                "<p style='color:#5b6b8c;line-height:1.6'>তোমার PHP coding কোনো output না দিয়ে থেমে গেছে। "
+                "সাধারণ কারণ: database (MySQL) connect হয়নি, config-এ ভুল তথ্য, অথবা coding-এ error।</p>"
+                + detail +
+                "<p style='color:#5b6b8c;line-height:1.6'>cPanel File Manager-এ config ফাইলটা check করো — "
+                "database host/user/password ঠিক আছে কিনা।</p>"
+                "</div></body></html>")
+            return 500, [("Content-Type", "text/html; charset=utf-8")], page_html.encode()
     return status, hdrs, payload
 
 def profit_stats(c):
@@ -2122,7 +2175,8 @@ class H(BaseHTTPRequestHandler):
         if file_ext(want) == "php":
             c.execute("UPDATE cpanel_projects SET views=views+1 WHERE id=?", (pid,)); c.commit()
             status, hdrs, payload = php_run(c, pid, want, self.command,
-                urlparse(self.path).query, self.headers, raw, self.path)
+                urlparse(self.path).query, self.headers, raw, self.path,
+                client_ip=self.client_ip(), host=self.headers.get("Host", ""))
             c.close(); return self.send_raw(status, hdrs, payload)
         if file_ext(want) in SERVER_CODE_EXT:
             c.close()
